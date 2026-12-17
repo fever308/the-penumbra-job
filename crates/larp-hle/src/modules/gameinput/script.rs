@@ -63,6 +63,8 @@ enum What {
     /// Left (0) or right (1), x, y.
     Stick(usize, f32, f32),
     Trigger(usize, f32),
+    /// Direct live PT mode switch (0 = stock GI, 1 = PT no SHaRC, 2 = PT + SHaRC).
+    PtMode(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +89,7 @@ impl fmt::Display for What {
             What::Up(b) => write!(f, "up {}", button_name(b)),
             What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
             What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+            What::PtMode(m) => write!(f, "pt_mode {m}"),
         }
     }
 }
@@ -148,7 +151,15 @@ fn what(words: &[&str]) -> Result<What, String> {
         ["up", b] => What::Up(button(b)?),
         ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
         ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
-        _ => return Err("not a step (press, down, up, stick, trigger)".into()),
+        ["pt_mode", m] => {
+            let mode = m
+                .parse::<u8>()
+                .ok()
+                .filter(|&v| v <= 2)
+                .ok_or_else(|| format!("`{m}` is not a PT mode (0, 1, or 2)"))?;
+            What::PtMode(mode)
+        }
+        _ => return Err("not a step (press, down, up, stick, trigger, pt_mode)".into()),
     })
 }
 
@@ -220,6 +231,9 @@ impl Scripted {
                 What::Up(bit) => self.buttons &= !bit,
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+                What::PtMode(mode) => {
+                    larp_gpu::pt_set_live_mode(mode, frame);
+                }
             }
         }
     }
@@ -339,6 +353,72 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
         Err((line, e)) => {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pt_mode_alongside_gamepad_steps() {
+        let script = "\
+            25s press A 650\n\
+            f2900 pt_mode 0\n\
+            f3200 pt_mode 1\n\
+            f3500 pt_mode 2\n\
+            40s stick l 0.5 -0.25\n\
+        ";
+        let steps = parse(script).expect("valid script with pt_mode must parse");
+        assert_eq!(steps.len(), 5);
+        assert_eq!(
+            steps[0],
+            Step {
+                when: When::Seconds(Duration::from_secs(25)),
+                what: What::Press(A, Duration::from_millis(650)),
+            }
+        );
+        assert_eq!(
+            steps[1],
+            Step {
+                when: When::Frame(2900),
+                what: What::PtMode(0),
+            }
+        );
+        assert_eq!(
+            steps[2],
+            Step {
+                when: When::Frame(3200),
+                what: What::PtMode(1),
+            }
+        );
+        assert_eq!(
+            steps[3],
+            Step {
+                when: When::Frame(3500),
+                what: What::PtMode(2),
+            }
+        );
+        assert_eq!(
+            steps[4],
+            Step {
+                when: When::Seconds(Duration::from_secs(40)),
+                what: What::Stick(0, 0.5, -0.25),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_pt_mode_values() {
+        for bad in [
+            "f2900 pt_mode 3",
+            "f2900 pt_mode -1",
+            "f2900 pt_mode foo",
+            "f2900 pt_mode",
+            "f2900 pt_mode 1 2",
+        ] {
+            assert!(parse(bad).is_err(), "expected error for `{bad}`");
         }
     }
 }

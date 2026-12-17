@@ -427,7 +427,7 @@ pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// Bytes per element of a buffer view, as the console's descriptor holds
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
-fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
+pub(crate) fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -2559,6 +2559,62 @@ impl HostHeap {
         D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: self.gpu + u64::from(index) * u64::from(self.step),
         }
+    }
+
+    /// Writes a Texture2D SRV into dynamic slot `index` and publishes it to the visible heap.
+    pub(crate) fn write_texture_srv(
+        &self,
+        index: u32,
+        resource: &ID3D12Resource,
+        desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    ) {
+        let Some(host) = host() else { return };
+        // SAFETY: `index` is a valid slot of this heap; `resource` and `desc` are valid.
+        unsafe {
+            host.device.CreateShaderResourceView(resource, Some(desc), self.write_cpu(index));
+        }
+        self.publish_slot(index);
+        self.set_shift(index, 0);
+        self.set_slot_shape(index, 2);
+    }
+
+    /// Writes an arbitrary (or null) SRV into dynamic slot `index` and publishes it.
+    pub(crate) fn write_srv(
+        &self,
+        index: u32,
+        resource: Option<&ID3D12Resource>,
+        desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    ) {
+        let Some(host) = host() else { return };
+        // SAFETY: `index` is a caller-owned dynamic slot of this heap.
+        unsafe {
+            host.device.CreateShaderResourceView(
+                resource,
+                desc.map(std::ptr::from_ref),
+                self.write_cpu(index),
+            );
+        }
+        self.publish_slot(index);
+    }
+
+    /// Writes a UAV into dynamic slot `index` and publishes it.
+    pub(crate) fn write_uav(
+        &self,
+        index: u32,
+        resource: Option<&ID3D12Resource>,
+        desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    ) {
+        let Some(host) = host() else { return };
+        // SAFETY: `index` is a caller-owned dynamic slot of this heap.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                resource,
+                None::<&ID3D12Resource>,
+                Some(desc),
+                self.write_cpu(index),
+            );
+        }
+        self.publish_slot(index);
     }
 
     pub(crate) fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -5009,6 +5065,49 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     placed_texture_with(view, false)
 }
 
+/// Resolves a title texture shader view (including placed/cast texture views and
+/// stencil-plane views) into its live host `ID3D12Resource`, validated
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC`, and `[width, height]` without mutating
+/// any descriptor heap. Used by host compute passes (e.g. HybridShift v2) that
+/// sample title G-buffer / history textures with exact title format & plane slice.
+pub(crate) fn resolve_texture_srv_desc(
+    view: &View,
+) -> Option<(ID3D12Resource, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>, [u32; 2])> {
+    let resolved = placed_texture(view).unwrap_or_else(|| view.clone());
+    let View::Shader(resource, desc) = resolved else {
+        return None;
+    };
+    let pin = crate::resource::held_texture(resource)?;
+    let copy = crate::resource::host_copy_made(pin.get())?;
+    let texture = &copy.texture;
+    // SAFETY: `Arc<HostTexture>` retains the live `ID3D12Resource`.
+    let shape = unsafe { texture.GetDesc() };
+    if shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || shape.DepthOrArraySize != 1
+        || shape.MipLevels == 0
+        || shape.SampleDesc.Count != 1
+        || shape.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        || shape.Width == 0
+        || shape.Height == 0
+        || shape.Width > 16384
+        || shape.Height > 16384
+    {
+        return None;
+    }
+    let mut host_desc = desc.as_ref().map(srv_desc);
+    if !fits(&shape, host_desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
+        return None;
+    }
+    if let Some(d) = &host_desc
+        && !in_texture_desc(&shape, &view_words(d), 4, false)
+    {
+        return None;
+    }
+    crate::residency::settle(texture);
+    let width = u32::try_from(shape.Width).ok()?;
+    Some((texture.clone(), host_desc, [width, shape.Height]))
+}
+
 /// [`placed_texture`]; `making`: for the making of a slot, counted.
 fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     const BUFFER: u32 = 1;
@@ -6202,5 +6301,139 @@ mod tests {
         assert_eq!(buffers.collect_from(4096, 16), expected_live.iter().copied().filter(|&s| s >= 4096).take(16).collect::<Vec<_>>());
         assert!(changed.is_empty());
         assert!(drain_buffer_changes(&changed).is_empty());
+    }
+}
+
+// Only the already bound heap is eligible. Don't initialize or replay a heap.
+impl super::Heap {
+    pub(crate) fn pt_projection_owner(&self) -> Option<std::sync::Arc<HostHeap>> {
+        self.pt_projection_heap()?;
+        self.host.get()?.as_ref().cloned()
+    }
+
+    pub(crate) fn pt_projection_heap(&self) -> Option<&HostHeap> {
+        let h = self.host.get()?.as_deref()?;
+        (!self.samplers() && !h.is_sampler() && h.shadow.is_some()).then_some(h)
+    }
+}
+
+fn pt_projection_format(own: DXGI_FORMAT, view: DXGI_FORMAT) -> bool {
+    // Normalized and floating-point color formats only. No signed/unsigned
+    // integer, depth, stencil, plane, typeless view, HDR reinterpretation or
+    // implicit conversion between two different typed formats.
+    let family = match view {
+        DXGI_FORMAT_R8_UNORM => DXGI_FORMAT_R8_TYPELESS,
+        DXGI_FORMAT_R8G8_UNORM => DXGI_FORMAT_R8G8_TYPELESS,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R16_UNORM => DXGI_FORMAT_R16_TYPELESS,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R16G16B16A16_TYPELESS,
+        DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB => DXGI_FORMAT_BC1_TYPELESS,
+        DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC2_UNORM_SRGB => DXGI_FORMAT_BC2_TYPELESS,
+        DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB => DXGI_FORMAT_BC3_TYPELESS,
+        DXGI_FORMAT_BC4_UNORM => DXGI_FORMAT_BC4_TYPELESS,
+        DXGI_FORMAT_BC5_UNORM => DXGI_FORMAT_BC5_TYPELESS,
+        DXGI_FORMAT_BC6H_UF16 => DXGI_FORMAT_BC6H_TYPELESS,
+        DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB => DXGI_FORMAT_BC7_TYPELESS,
+        _ => return false,
+    };
+    (own == view || own == family) && (own == view || crate::resource::target_format(view.0 as u32) != own.0 as u32)
+}
+
+fn pt_projection_layout(
+    texture: &ID3D12Resource,
+    words: &[u32; 10],
+    shape: u32,
+) -> Result<i32, &'static str> {
+    // SAFETY: this COM reference is held across the metadata query.
+    let d = unsafe { texture.GetDesc() };
+    let view = srv_desc(words);
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Flags.0 != 0
+        || d.Width == 0 || d.Width > 16384 || d.Height == 0 || d.Height > 16384
+        || d.SampleDesc.Count != 1 || d.SampleDesc.Quality != 0 || d.MipLevels == 0
+    {
+        return Err("resource-layout");
+    }
+    if !pt_projection_format(d.Format, view.Format) { return Err("format"); }
+    let required = D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0 |
+        if shape == 2 { D3D12_FORMAT_SUPPORT1_TEXTURECUBE.0 } else { D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 };
+    if format_support(view.Format).0 & required != required { return Err("unsampleable"); }
+    if view.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
+        return Err("channel-mapping");
+    }
+    let (first, levels, clamp) = match (shape, view.ViewDimension) {
+        (1, D3D12_SRV_DIMENSION_TEXTURE2D) if d.DepthOrArraySize == 1 => {
+            // SAFETY: the discriminant names Texture2D.
+            let v = unsafe { view.Anonymous.Texture2D };
+            if v.PlaneSlice != 0 { return Err("plane"); }
+            (v.MostDetailedMip, v.MipLevels, v.ResourceMinLODClamp)
+        }
+        (2, D3D12_SRV_DIMENSION_TEXTURECUBE) if d.DepthOrArraySize == 6 && d.Width == u64::from(d.Height) => {
+            // SAFETY: the discriminant names TextureCube.
+            let v = unsafe { view.Anonymous.TextureCube };
+            (v.MostDetailedMip, v.MipLevels, v.ResourceMinLODClamp)
+        }
+        _ => return Err("view-dimension"),
+    };
+    let available = u32::from(d.MipLevels).checked_sub(first).ok_or("first-mip")?;
+    if available == 0 || levels == 0 || (levels != u32::MAX && levels > available)
+        || clamp != 0.0 || !in_texture_desc(&d, &view_words(&view), 4, false)
+    {
+        return Err("mip-range");
+    }
+    Ok(view.Format.0)
+}
+
+impl HostHeap {
+    /// Publish to one fresh, list-owned private slot only on success.
+    /// Never call make_from, repair a slot, upload, transition, or sample here.
+    pub(crate) fn pt_projection_copy(
+        &self,
+        heap: &super::Heap,
+        index: u32,
+        shape: u32,
+        private: u32,
+    ) -> Result<(ID3D12Resource, i32), &'static str> {
+        use std::sync::atomic::Ordering::Acquire;
+        use windows::core::Interface;
+        if !std::ptr::eq(heap.pt_projection_heap().ok_or("unbound")?, self)
+            || index == 0 || index >= self.count().min(self.title_null()) || index >= (1 << 24)
+            || private <= self.dynamic_base || private - self.dynamic_base >= self.dynamic
+            || host().is_none()
+        {
+            return Err("bounds");
+        }
+        let expected = match shape { 1 => 2, 2 => 5, _ => return Err("shape") };
+        let handle = heap.handle(index).ok_or("no-slot")?;
+        if heap.index(handle) != Some(index) { return Err("handle"); }
+        // Match the title record and the host's actual publication while
+        // holding the same per-slot lock used by every mirror and unmake.
+        let made = self.made.try_lock(index).ok_or("busy")?;
+        let words = super::record_words(handle);
+        let Some(super::DecodedRecord::Staged(record)) = super::record_from_words(words)
+            else { return Err("not-staged"); };
+        let key = (u64::from(record.generation) << 32) | u64::from(record.i);
+        let ready = self.made_ready.get(index as usize).ok_or("no-mirror")?;
+        if key == 0 || key == REMADE_AWAY || key != made.get() || ready.load(Acquire) != key {
+            return Err("not-current");
+        }
+        let view = super::view_of_record(&record).ok_or("stale-view")?;
+        if self.slot_shape(index) != expected || self.slot_shift(index) != 0 {
+            return Err("shadow-shape");
+        }
+        let (texture, fields) = crate::texevents::pt_projection_source(handle, &view)?;
+        let kept = self.kept.get(index as usize).ok_or("not-retained")?
+            .try_lock().map_err(|_| "retention-busy")?;
+        if kept.as_ref().is_none_or(|r| r.as_raw() != texture.as_raw()) {
+            return Err("texture-changed");
+        }
+        let format = pt_projection_layout(&texture, &fields, shape)?;
+        if super::record_words(handle) != words || ready.load(Acquire) != key {
+            return Err("slot-changed");
+        }
+        // Private destination has never been bound by this list. Source is
+        // still locked. The caller retains the texture through list reset.
+        self.copy_slot(private, index);
+        Ok((texture, format))
     }
 }

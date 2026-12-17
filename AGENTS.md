@@ -18,6 +18,7 @@ Make the problem reproducible and keep the change easy to review. For a local ch
 - Pair performance measurements with separate [visual checks](docs/development/performance.md). Keep scored runs capture-free, inspect matched reference, unchanged control and candidate frames, and inspect separate motion clips. Missing rendering, mismatched scenes or unexplained regressions disqualify a win. Require both credible speed and visual evidence before changing defaults.
 - For [performance](docs/development/performance.md), compare like-for-like runs, include tails and document confounders. For shader or release work state [cache impact](docs/development/shader-cache.md). Use one normal warm-up for local playtests. Verify a separate warm restart for release.
 - Use "the game" or "the title" in public prose. Do not expose local paths, private reports or unpublished build details.
+- Never include proprietary SDK headers (e.g. RTXDI / LicenseRef-NvidiaProprietary) or sourceless .dxil files; write clean-room GPL-3.0-or-later HLSL and run tools/check_release_hygiene.py.
 
 ## Command map
 

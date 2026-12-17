@@ -1342,6 +1342,8 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
             }
         } else {
             let index = with.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
+            // The GI producers restore their original packed SRV shifts into word 7 below.
+            let index = if v.slot == crate::pt::HOST_SCENE { index.max(8) } else { index };
             with.user_data.push(UserData { index, slot: v.slot, root, dword: v.dword });
         }
         let slot = SLOT_RTAS + v.k;
@@ -1364,6 +1366,13 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    let lab_view = file.views.iter().any(|v| v.slot == crate::pt::HOST_SCENE);
+    if lab_view && !(crate::pt::diffuse() && stage == "compute"
+        && (crate::pt::PRODUCERS.contains(&hash) || (hash==crate::pt::SUN && crate::pt::sun())) && file.views.len() == 1
+        && file.views[0].k == 0 && file.views[0].dword == 0) {
+        tracing::warn!(hash, "PT: inactive or unsupported private scene declaration, using translation");
+        return None;
+    }
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1460,6 +1469,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             dword: 0,
         });
     }
+    if lab_view && hash==crate::pt::SUN && !with.user_data.iter().any(|u|
+        u.index==8 && u.slot==crate::pt::HOST_SCENE && u.root==RootType::Other(USER_RTAS)) {
+        tracing::warn!(hash,"PT: sun visibility validity slot unavailable, keeping original");
+        return None;
+    }
     for &(t_reg, table_slot, entry, max_bytes) in &file.srvs {
         if !with.root_srvs.contains(&t_reg) {
             with.root_srvs.push(t_reg);
@@ -1470,6 +1484,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
     }
     with.promoted_table_uavs.extend_from_slice(&file.tuavs);
+    let lab_light = hash==crate::pt::LOCAL && stage=="compute" && crate::pt::local();
+    if (lab_view || lab_light) && !with.root_uavs.contains(&SLOT_RT_COUNTS)
+        && file.bindings.iter().any(|b| b.space == ROOT_CBV_SPACE && b.kind == 7
+            && (b.lower..=b.upper).contains(&u32::from(SLOT_RT_COUNTS))) {
+        with.root_uavs.push(SLOT_RT_COUNTS);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)

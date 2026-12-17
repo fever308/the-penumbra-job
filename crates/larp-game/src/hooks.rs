@@ -1296,6 +1296,9 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// Full-resolution (`1920x1088`) RT reflection grid & double-free guard for the PT mod
+    /// (`larp_hle::pt_reflections`).
+    pub pt_reflections: Option<PtReflections>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2206,7 +2209,63 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    pt_reflections: Some(PtReflections {
+        // push rbp; push r15; push r14; push r13 (7 bytes, whole instructions).
+        sr_init_reset: Function {
+            rva: 0x1EE_A9E0,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // push rsi; push rbx; sub rsp, 28h (6 bytes, whole instructions).
+        sr_frame_update: Function {
+            rva: 0x22_AEE0,
+            entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push r15; push r14; push r13; push r12 (8 bytes, whole instructions).
+        sr_destroy: Function {
+            rva: 0x358_D170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        tier_table: 0x6B4_D760,
+        q2_rough: 0x6B4_D9D0,
+        sr_active_gi_tier: 0x6B4_DEF4,
+        sr_upscale_mode: 0x6B4_DF58,
+        sr_tile_buf_a: 0x876_E640,
+        sr_tile_view_a: 0x876_E660,
+        sr_tile_buf_b: 0x876_E680,
+        sr_tile_view_b: 0x876_E6A0,
+    }),
 }];
+
+/// Title hooks and globals for full-resolution (`1920x1088`) RT reflections
+/// (`larp_hle::pt_reflections`): unlocks the native full-res direct reflection
+/// grid on GI Medium & High, keeps `sr_upscale_mode` synced per frame, optionally
+/// raises the Tier-2 roughness cutoff, and prevents aliased tile double-frees on
+/// reset/teardown.
+#[derive(Debug, Clone, Copy)]
+pub struct PtReflections {
+    /// Stochastic reflections reset: reads the 4-row RT quality table and allocates targets.
+    pub sr_init_reset: Function,
+    /// Per-frame stochastic reflections update on the render thread.
+    pub sr_frame_update: Function,
+    /// Stochastic reflections teardown: frees both tile buffer/view pointer arrays.
+    pub sr_destroy: Function,
+    /// Four 0x100-byte RT quality rows (Low, Medium, High, Ultra); shift triplet `[u32; 3]` at `+0x20`.
+    pub tier_table: usize,
+    /// High row (row 2) reflection roughness cutoff vector (`+0x70`, stock `[0.5, 0.75, 0.5, 0.5]`).
+    pub q2_rough: usize,
+    /// Active GI quality tier (`i32`, `0..=3`).
+    pub sr_active_gi_tier: usize,
+    /// Direct vs half-res upscaler switch (`u8`: `0` = full-res direct, `1` = half-res upscaler).
+    pub sr_upscale_mode: usize,
+    /// Full-res reflection tile buffer/view pointer arrays A and B (3 entries each, aliased on direct path).
+    pub sr_tile_buf_a: usize,
+    pub sr_tile_view_a: usize,
+    pub sr_tile_buf_b: usize,
+    pub sr_tile_view_b: usize,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a
@@ -2519,5 +2578,21 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn pt_reflections_hook_table_matches_retail_offsets() {
+        let p = retail().pt_reflections.expect("1.0.2.1 pt_reflections entry");
+        assert_eq!(p.sr_init_reset.rva, 0x1EE_A9E0);
+        assert_eq!(p.sr_frame_update.rva, 0x22_AEE0);
+        assert_eq!(p.sr_destroy.rva, 0x358_D170);
+        assert_eq!(p.tier_table, 0x6B4_D760);
+        assert_eq!(p.q2_rough, p.tier_table + 2 * 0x100 + 0x70);
+        assert_eq!(p.sr_active_gi_tier, 0x6B4_DEF4);
+        assert_eq!(p.sr_upscale_mode, 0x6B4_DF58);
+        assert_eq!(p.sr_tile_buf_a, 0x876_E640);
+        assert_eq!(p.sr_tile_view_a, 0x876_E660);
+        assert_eq!(p.sr_tile_buf_b, 0x876_E680);
+        assert_eq!(p.sr_tile_view_b, 0x876_E6A0);
     }
 }

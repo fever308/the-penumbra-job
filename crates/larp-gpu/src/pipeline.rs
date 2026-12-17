@@ -809,6 +809,14 @@ fn translate(
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    if crate::pt::trace() && !quad_masked && !unpromoted
+        && programs.iter().any(|p| matches!(p.io,larp_shader::native::StageIo::Cs(_)))
+        && let Some(bytes) = host.dxil.get(4..20)
+    {
+        let digest = blake3::hash(container).to_hex();
+        let dx = u128::from_be_bytes(bytes.try_into().unwrap());
+        tracing::info!("PT_MAP hash={} dx={dx:032x} len={}", &digest.as_str()[..16], host.dxil.len());
+    }
     Ok(native_half(host, programs))
 }
 

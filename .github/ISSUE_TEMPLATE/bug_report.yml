@@ -1,28 +1,33 @@
-name: Bug or crash
-description: Something broke, crashed, looks wrong or runs badly.
+name: Bug or visual issue
+description: Report a crash, rendering artifact, or regression in the path-tracing pipeline.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Please include logs and specs from the same run. Check for updates before reporting.
+        Thank you for reporting an issue. Please note that this project is independently maintained and **external pull requests are not currently accepted**.
 
-        On Windows, check **PC Setup** for recommendations. For experimental Radeon or Linux builds, include the build ID. On Linux, include your distribution, Wine or Proton version, and vkd3d-proton version.
+        **Before submitting:**
+        - Do **not** upload original title files, executables, game assets, saves, shader caches, or proprietary runtime DLLs.
+        - Do **not** name or reference the underlying title. Refer to it as "the title" or "the game."
+        - Strip personal usernames, machine names, and local filesystem paths from logs before attaching them.
+
+        If the issue reproduces with path tracing disabled, please check upstream [Vodka](https://github.com/skuza-oss/vodka).
 
   - type: input
     id: version
     attributes:
-      label: VODKA version
-      description: Include the release tag or build ID. On Windows, check the bottom of the launcher sidebar.
-      placeholder: v0.6.3
+      label: Build version or commit hash
+      description: Include the release tag or exact git commit hash and build ID from the log.
+      placeholder: 52679aa
     validations:
       required: true
 
   - type: input
     id: gpu
     attributes:
-      label: Graphics card and VRAM
-      placeholder: RTX 3070 8 GB
+      label: GPU and VRAM
+      placeholder: RTX 4090 24 GB
     validations:
       required: true
 
@@ -30,97 +35,69 @@ body:
     id: driver
     attributes:
       label: GPU driver version
-      description: Include your driver name and version, such as NVIDIA, AMD Software or Mesa.
-      placeholder: "621.47"
+      placeholder: NVIDIA 5xx.xx
     validations:
       required: true
 
   - type: input
-    id: cpu-ram
+    id: os-cpu
     attributes:
-      label: CPU and RAM
-      placeholder: Ryzen 7 5800X, 32 GB
-    validations:
-      required: true
-
-  - type: input
-    id: windows
-    attributes:
-      label: Operating system and version
-      placeholder: Windows 11 24H2
-    validations:
-      required: true
-
-  - type: dropdown
-    id: console
-    attributes:
-      label: Console profile
-      options:
-        - Series S
-        - Series X
+      label: OS, CPU, and RAM
+      placeholder: Windows 11 x64, 32 GB
     validations:
       required: true
 
   - type: input
     id: settings
     attributes:
-      label: Resolution, upscaler and frame generation
-      placeholder: 1920x1080, DLSS Quality, Frame Gen off
+      label: Resolution, upscaler, and Ray Reconstruction
+      placeholder: 3840x2160, DLSS Performance, Ray Reconstruction on, Frame Gen off
     validations:
       required: true
 
-  - type: dropdown
-    id: when
+  - type: textarea
+    id: pt-flags
     attributes:
-      label: When does it happen?
-      options:
-        - Preparing shaders
-        - Starting the game / loading screen
-        - In game (gameplay)
-        - In a cutscene
-        - In the launcher
-        - Other
+      label: Path-tracing flags / configuration
+      description: List any `LARP_PT_*` environment variables enabled (or note whether this is the baseline configuration or an experimental flag such as `LARP_PT_HYBRID_SHIFT_APPLY=1` or `LARP_PT_DIRECT_DI=1`).
+      placeholder: |
+        LARP_PT_DIFFUSE=1
+        LARP_PT_SHARC=1
+        LARP_PT_DIRECT_DI=1
     validations:
       required: true
 
   - type: textarea
     id: what
     attributes:
-      label: What happened?
-      description: What you expected, what happened instead, and the exact error message (e.g. "Play ended with exit code ... (0x...)"). Screenshots or short videos help.
+      label: What happened
+      description: Describe the expected behavior, observed behavior, and any exact error message or artifact.
     validations:
       required: true
 
   - type: textarea
     id: steps
     attributes:
-      label: How to make it happen again
-      placeholder: |
-        1. Load a save in chapter 2
-        2. Drive to the bar
-        3. Crash after ~10 minutes
+      label: Reproduction steps
+      description: Describe how to reproduce the issue (use generic terms such as "outdoor daytime scene", "interior room", or "night street scene").
     validations:
       required: true
 
   - type: textarea
     id: logs
     attributes:
-      label: Logs (required)
+      label: Logs (redacted)
       description: |
-        **Drag and drop the files into this box** (zip them if GitHub refuses a file):
-        - Windows: `launcher.log` from **Console → Open Logs Folder**
-        - Linux: choose **Log → Save log** in the Linux launcher. For the full terminal output, append `> vodka.log 2>&1` to the `linux/run.sh` command.
-        - For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.
-      placeholder: Drop launcher.log and crashes.log here
+        Attach redacted logs from the same run (zip if needed). For crashes, check `<data-dir>/<title-id>/crashes.log` and remove any personal paths or identifying data before uploading.
     validations:
-      required: true
+      required: false
 
   - type: checkboxes
     id: checks
     attributes:
-      label: Checks
+      label: Confirmation
       options:
-        - label: I'm on the latest VODKA version.
+        - label: I have removed personal paths and identifying information, and attached no game files or saves.
           required: true
-        - label: On Windows, I reviewed PC Setup.
-          required: false
+        - label: I have not named or referenced the underlying title.
+          required: true

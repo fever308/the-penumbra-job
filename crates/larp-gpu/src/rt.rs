@@ -173,8 +173,8 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
+    material: Option<PtMaterial>,
     copies: Copies,
 }
 
@@ -299,8 +299,8 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
+        material: make_pt_material(host),
         copies,
     })
 }
@@ -354,7 +354,448 @@ const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
-const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+// Isolated path diagnostics follow, never overlap, the engine's counters.
+const PT_BASE: u32 = 34112/4;
+const _: () = assert!(PT_BASE >= POSITION_COUNTS_AT + POSITION_COUNTS);
+const COUNTS_DWORDS: u32 = PT_BASE + 80;
+const PT_SUN_FIRST: u32 = 34304 / 4;
+const PT_LOCAL_FIRST: u32 = 34368 / 4;
+const _: () = assert!(PT_SUN_FIRST >= MIRROR_FIRST + MIRROR_WORDS as u32);
+const _: () = assert!(PT_SUN_FIRST + 16 <= PT_LOCAL_FIRST);
+const _: () = assert!(PT_LOCAL_FIRST + 16 <= COUNTS_DWORDS);
+
+// Validation-only independent guide histogram. The first 32 dwords belong
+// to the two diffuse receivers. The last 32 words count sun and local visibility.
+const MIRROR_FIRST: u32 = PT_BASE + 32;
+const MIRROR_WORDS: usize = 16;
+const _: () = assert!(MIRROR_FIRST + MIRROR_WORDS as u32 <= COUNTS_DWORDS);
+const _: () = assert!((MIRROR_FIRST * 4).is_multiple_of(16));
+
+pub(crate) fn pt_mirror_counter_view(list: &HostList) -> Option<u64> {
+    let ready = made()?;
+    let gpu = ready.counts_gpu.checked_add(u64::from(MIRROR_FIRST) * 4)?;
+    list.keep(&ready.counts);
+    Some(gpu)
+}
+
+pub(crate) fn pt_mirror_samples() -> Option<[u32; MIRROR_WORDS]> {
+    let ready = made()?;
+    // SAFETY: bounded volatile reads in the live, coherent Ready mapping.
+    // Independent counts can race GPU increments. Never use them as fences.
+    Some(std::array::from_fn(|i| unsafe {
+        std::ptr::read_volatile((ready.counts_data as *const u32).add(MIRROR_FIRST as usize + i))
+    }))
+}
+
+pub(crate) fn pt_counts() -> Option<[u32; 32]> {
+    let ready=made()?;
+    // SAFETY: bounded, aligned u32 counters in the coherent mapping owned by Ready
+    // for this process. Informational only, not a synchronization signal.
+    Some(std::array::from_fn(|i|unsafe {
+        std::ptr::read_volatile((ready.counts_data as *const u32).add(PT_BASE as usize+i))
+    }))
+}
+
+// Opt-in lab cache. A single raw UAV at u247, space1 contains a 16 MiB
+// table, two 128-dword sets of sampled counters and a 6 MiB light sidecar.
+// Never share this allocation with the title or the existing PT counters.
+pub(crate) const SLOT_MATERIAL: u8 = 247;
+const PT_MATERIAL_BYTES: u64 = 0x0160_0400;
+// Four lanes, one for each receiver and frame parity. One weighted
+// replay seed per 2x2 footprint. 2,097,152 slots cover 3840x2160 input.
+// Cap is checked before the first cached GPU read including camera data.
+pub(crate) const PT_REPLAY_CAP:u32=1<<21;
+const PT_REPLAY_HEADER:u64=256;
+const PT_REPLAY_STRIDE:u64=24;
+const fn pt_buffer_bytes(replay:bool)->u64 {
+    if replay { PT_MATERIAL_BYTES+PT_REPLAY_HEADER+4*PT_REPLAY_STRIDE*(PT_REPLAY_CAP as u64)+256 }
+    else { PT_MATERIAL_BYTES }
+}
+#[path="rt/pt_predict.rs"]
+pub(crate) mod pt_predict;
+#[path="rt/pt_depth_probe.rs"]
+pub(crate) mod pt_depth_probe;
+#[path="rt/pt_near.rs"]
+pub(crate) mod pt_near;
+#[path="rt/pt_sharc.rs"]
+pub(crate) mod pt_sharc;
+#[path="rt/pt_hybrid_shift.rs"]
+pub(crate) mod pt_hybrid_shift;
+#[path="rt/pt_ref.rs"]
+pub(crate) mod pt_ref;
+pub(crate) const PT_NEAR_BASE:u64=0x0D60_0600;
+const PT_NEAR_STATS:u64=PT_NEAR_BASE+0x0241_4000;
+const fn pt_total_bytes(replay:bool, near:bool)->u64 {
+    if replay && near {PT_NEAR_BASE+0x0352_0000} else {pt_buffer_bytes(replay)}
+}
+fn audit_xy()->bool {
+    pt_predict::fresh() && pt_predict::enabled() && crate::rr::rays::audit()
+}
+const _: () = assert!(pt_predict::COUNTERS + pt_predict::READBACK + 128 <= PT_NEAR_BASE + 0x0242_0000);
+fn pt_readback_bytes()->u64 {
+    PT_MATERIAL_COUNTER_BYTES + (if crate::pt_material::near(){64}else{0})
+        + (if pt_predict::enabled(){pt_predict::READBACK}else{0})
+        + (if audit_xy(){128}else{0})
+}
+const PT_MATERIAL_COUNTER_OFFSET: u64 = 0x0100_0000;
+const PT_MATERIAL_COUNTER_BYTES: u64 = 1024;
+const PT_MATERIAL_ZERO_BYTES: u64 = 1 << 20;
+const PT_MATERIAL_INTERVAL: u64 = 240;
+const PT_MATERIAL_PENDING: u64 = 4;
+const _: () = assert!(PT_MATERIAL_COUNTER_OFFSET + PT_MATERIAL_COUNTER_BYTES + (6 << 20) == PT_MATERIAL_BYTES);
+const _: () = assert!(PT_MATERIAL_COUNTER_BYTES == 2 * 128 * 4);
+
+struct PtMaterial {
+    resource: ID3D12Resource,
+    gpu: u64,
+    bytes: u64,
+    split: bool,
+    sharc: bool,
+    sharc_v2: bool,
+    hybrid_shift_v2: bool,
+    next_sample: AtomicU64,
+    pending: AtomicU64,
+}
+
+fn make_pt_material(host: &'static crate::host::Host) -> Option<PtMaterial> {
+    if off() || !crate::pt_config::get().material_queue.material.is_on() {
+        return None;
+    }
+    let result = allocate_pt_material(host);
+    if let Some(cache)=result.as_ref() {
+        tracing::info!(bytes = cache.bytes, slot = SLOT_MATERIAL, "PT_MATERIAL initialized");
+        if cache.split {tracing::info!(bytes=cache.bytes, "PT_SPLIT active");}
+        if cache.sharc_v2 {tracing::info!(bytes=cache.bytes, "PT_SHARC_V2 buffer active");}
+        if cache.hybrid_shift_v2 {tracing::info!(bytes=cache.bytes, "PT_HS2 buffer active");}
+    } else {
+        tracing::warn!("PT_MATERIAL unavailable, keeping existing RT resources");
+    }
+    result
+}
+
+fn material_zero_ranges(bytes:u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..bytes)
+        .step_by(PT_MATERIAL_ZERO_BYTES as usize)
+        .map(move |at| (at, PT_MATERIAL_ZERO_BYTES.min(bytes-at)))
+}
+
+fn allocate_pt_material(host: &'static crate::host::Host) -> Option<PtMaterial> {
+    // A recycled card heap is not guaranteed to be zeroed. Copy one reusable
+    // zero-filled upload block into every byte before publishing Ready.
+    // Resolve the regular pack and its near manifest first. Only the completed
+    // profile can request a second tail. No call below may re-enter ready().
+    let cfg = crate::pt_config::get();
+    let replay=crate::pt_material::replay();
+    let near=crate::pt_material::near();
+    let split=crate::pt_material::split_profile();
+    let sharc=crate::pt_material::sharc_profile();
+    let sharc_v2=crate::pt_material::sharc_v2_profile();
+    let hybrid_shift_v2=crate::pt_material::hybrid_shift_v2_profile();
+    let requested=cfg.material_queue.split.is_on();
+    let hidden=cfg.live_window.hidden.is_on();
+    let Some(plan) = crate::pt_material::verified_plan() else {
+        tracing::warn!("PT_MATERIAL refused allocation: pack failed contract verification");
+        return None;
+    };
+    let Some(bytes)=pt_near::allocation(replay,near,split,requested,hidden,sharc,sharc_v2,hybrid_shift_v2) else {
+        tracing::warn!("PT_SPLIT rejected profile or resource mismatch");
+        return None;
+    };
+    if let Err(reason) = crate::pt_config::verify_u247_allocation(plan, bytes, split, sharc, sharc_v2, hybrid_shift_v2) {
+        tracing::warn!(profile = plan.profile_id(), bytes, %reason, "PT_MATERIAL refused u247 allocation");
+        return None;
+    }
+    if split && (!pt_predict::split_ready() || !pt_near::prepare_split(&host.device)) {
+        tracing::warn!("PT_SPLIT rejected helper, capture or queue ABI");
+        return None;
+    }
+    let resource = buffer(bytes, D3D12_RESOURCE_STATE_COPY_DEST, "PT material cache")?;
+    crate::host::name(&resource, || "PT material cache".into());
+    // SAFETY: live card buffer.
+    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+    if gpu == 0 || !gpu.is_multiple_of(16) || gpu.checked_add(bytes).is_none() {
+        return None;
+    }
+    let (zero, data) = host.upload_buffer(crate::hostmem::Pool::RayTracing, PT_MATERIAL_ZERO_BYTES)?;
+    if data.is_null() {
+        return None;
+    }
+    // SAFETY: upload_buffer maps the requested number of bytes.
+    unsafe {
+        std::ptr::write_bytes(data, 0, PT_MATERIAL_ZERO_BYTES as usize);
+        zero.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: PT_MATERIAL_ZERO_BYTES as usize }));
+    }
+    let list = host.new_list().ok()?;
+    list.note_gpu_work();
+    list.keep(&zero);
+    list.keep(&resource);
+    // SAFETY: the source remains GENERIC_READ. Each non-overlapping
+    // destination interval is wholly in the COPY_DEST buffer.
+    unsafe {
+        for (at, len) in material_zero_ranges(bytes) {
+            list.list.CopyBufferRegion(&resource, at, &zero, 0, len);
+        }
+        list.list.ResourceBarrier(&[transition(
+            &resource,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+    }
+    list.close();
+    // make_ready already runs a synchronous list at this lock-free point.
+    // OnceLock publishes the address only after the initialization fence.
+    host.execute(&[&list]);
+    Some(PtMaterial { resource, gpu, bytes, split, sharc, sharc_v2, hybrid_shift_v2, next_sample: AtomicU64::new(0), pending: AtomicU64::new(0) })
+}
+
+/// Call on the open recording before EVERY cache dispatch, including
+/// repeated bindings and reads. Every stage may increment the sampled
+/// counters. The host orders touched RT lists across graphics and compute.
+pub(crate) fn pt_material_barrier(list: &HostList) -> Option<u64> {
+    let cache = made()?.material.as_ref()?;
+    list.note_rt_write();
+    list.note_gpu_barrier_work();
+    list.keep(&cache.resource);
+    // SAFETY: scoped to the live, private resource. The completion of any
+    // previous participating queue is enforced through note_rt_write.
+    unsafe { list.list.ResourceBarrier(&[resource_uav_barrier(&cache.resource)]) };
+    let frame = crate::queue::presented().saturating_add(1);
+    if material_sample_due(&cache.next_sample, frame) {
+        cache.record_sample(list, frame);
+    }
+    Some(cache.gpu)
+}
+
+fn material_sample_due(next: &AtomicU64, frame: u64) -> bool {
+    frame >= next.load(Ordering::Relaxed)
+        && next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            (frame >= old).then(|| frame.saturating_add(crate::pt_material::publication::sample_interval(PT_MATERIAL_INTERVAL)))
+        }).is_ok()
+}
+
+// Cap pending readbacks even if a recording is parked indefinitely.
+struct MaterialTicket<'a>(&'a AtomicU64);
+
+impl<'a> MaterialTicket<'a> {
+    fn reserve(pending: &'a AtomicU64) -> Option<Self> {
+        pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < PT_MATERIAL_PENDING).then(|| n + 1)
+        }).ok()?;
+        Some(Self(pending))
+    }
+}
+
+impl Drop for MaterialTicket<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl PtMaterial {
+    fn record_sample(&'static self, list: &HostList, frame: u64) {
+        let Some(ticket) = MaterialTicket::reserve(&self.pending) else {
+            tracing::warn!(frame, "PT_MATERIAL readbacks still retained, skipping sample");
+            return;
+        };
+        let Some(readback) = host().and_then(|h| {
+            h.read_back_buffer(crate::hostmem::Pool::RayTracing, pt_readback_bytes())
+        }) else {
+            tracing::warn!(frame, "PT_MATERIAL counter readback unavailable");
+            return;
+        };
+        list.note_gpu_work();
+        // SAFETY: host readback buffers start in COPY_DEST. This span is
+        // entirely inside the counter block and the next user sees UAV state.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &self.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&readback, 0, &self.resource, PT_MATERIAL_COUNTER_OFFSET, PT_MATERIAL_COUNTER_BYTES);
+            if crate::pt_material::near() {
+                list.list.CopyBufferRegion(&readback,PT_MATERIAL_COUNTER_BYTES,&self.resource,PT_NEAR_STATS,64);
+                if pt_predict::enabled() {
+                    list.list.CopyBufferRegion(&readback,PT_MATERIAL_COUNTER_BYTES+64,&self.resource,
+                        pt_predict::COUNTERS,pt_predict::READBACK);
+                    if audit_xy() {
+                        list.list.CopyBufferRegion(&readback, PT_MATERIAL_COUNTER_BYTES+64+pt_predict::READBACK,
+                            &self.resource,pt_predict::COUNTERS+pt_predict::READBACK,128);
+                    }
+                }
+            }
+            list.list.ResourceBarrier(&[transition(
+                &self.resource,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        // This closure owns a dedicated readback until HostList::clear,
+        // after the last submission. Replay writes it again, so reading
+        // at the first fence completion would be too early.
+        let sample = MaterialSample { readback, frame, submitted: AtomicU64::new(0), _ticket: ticket };
+        list.defer_host(move || sample.on_submit());
+    }
+}
+
+struct MaterialSample {
+    readback: ID3D12Resource,
+    frame: u64,
+    submitted: AtomicU64,
+    _ticket: MaterialTicket<'static>,
+}
+
+impl MaterialSample {
+    fn on_submit(&self) {
+        static ORDER: AtomicU64 = AtomicU64::new(0);
+        self.submitted.store(ORDER.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Release);
+    }
+}
+
+impl Drop for MaterialSample {
+    fn drop(&mut self) {
+        let serial = self.submitted.load(Ordering::Acquire);
+        if serial == 0 {
+            // A discarded recording never populated the readback.
+            return;
+        }
+        let range = D3D12_RANGE { Begin: 0, End: pt_readback_bytes() as usize };
+        let mut data = std::ptr::null_mut();
+        let mut words = [0u32; 432];
+        assert!(range.End <= std::mem::size_of_val(&words));
+        // SAFETY: list reset or release follows the last submission fence.
+        // Copy only the allocated diagnostics ranges. No reads race a replay.
+        unsafe {
+            if self.readback.Map(0, Some(&range), Some(&mut data)).is_err() {
+                tracing::warn!(serial, "PT_MATERIAL readback map failed");
+                return;
+            }
+            if !data.is_null() {
+                std::ptr::copy_nonoverlapping(data.cast::<u8>(), words.as_mut_ptr().cast::<u8>(), range.End);
+            }
+            self.readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+        if data.is_null() {
+            tracing::warn!(serial, "PT_MATERIAL readback mapping unavailable");
+            return;
+        }
+        if crate::pt_material::near() {
+            tracing::info!(frame=self.frame,serial,stats=?&words[256..272],"PT_NEAR counters");
+            if pt_predict::enabled(){
+                if audit_xy() {
+                    crate::rr::rays::audit_gpu(self.frame, &words[400..432]);
+                }
+                for (parity,data) in words[272..400].chunks_exact(64).enumerate(){
+                    if data[0]!=0x3152_504e || data[1]==0 || data[1]>=0x8000_0000 ||
+                        (data[1] as usize & 1)!=parity {continue;}
+                    tracing::info!(frame=self.frame,serial,epoch=data[1],status=data[3],
+                        stats=?data,"PT_PREDICT_GPU");
+                }
+            }
+        }
+        crate::pt_material::projection::observe(serial, &words[..256]);
+        // Both pings are cumulative uint32 values. No CPU writes or resets.
+        tracing::info!(
+            frame = self.frame, serial, ping0 = ?&words[..128], ping1 = ?&words[128..256],
+            "PT_MATERIAL counter snapshot"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pt_material_tests {
+    use super::*;
+
+    #[test]
+    fn pt_replay_bytes_bound_full_hd_and_uhd_lanes(){
+        assert_eq!(pt_buffer_bytes(false),0x0160_0400);
+        assert_eq!(pt_buffer_bytes(true),0x0D60_0600);
+        assert_eq!(pt_total_bytes(false,true), pt_buffer_bytes(false));
+        assert_eq!(pt_total_bytes(true,false), PT_NEAR_BASE);
+        assert_eq!(pt_total_bytes(true,true),0x10B2_0600);
+        assert!(PT_NEAR_STATS + 64 < pt_total_bytes(true,true));
+        assert!(1920*1080<=PT_REPLAY_CAP);
+        assert_eq!(material_zero_ranges(pt_buffer_bytes(true)).map(|(_,len)|len).sum::<u64>(),pt_buffer_bytes(true));
+    }
+    #[test]
+    fn zero_upload_covers_the_table_counters_and_sidecar_exactly_once() {
+        let mut end = 0;
+        for (at, len) in material_zero_ranges(pt_buffer_bytes(false)) {
+            assert_eq!(at, end);
+            assert!((1..=PT_MATERIAL_ZERO_BYTES).contains(&len));
+            end += len;
+        }
+        assert_eq!(end, 0x0160_0400);
+        assert_eq!(PT_MATERIAL_COUNTER_OFFSET, 0x0100_0000);
+        assert_eq!(PT_MATERIAL_COUNTER_BYTES, 1024);
+        assert_eq!(SLOT_MATERIAL, 247);
+    }
+
+    #[test]
+    fn first_recorder_claims_each_sampling_interval() {
+        let next = AtomicU64::new(0);
+        assert!(material_sample_due(&next, 7));
+        assert!(!material_sample_due(&next, 7));
+        assert!(!material_sample_due(&next, 6));
+        assert!(!material_sample_due(&next, 246));
+        assert!(material_sample_due(&next, 247));
+        let winners = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| material_sample_due(&next, 487))).collect();
+            workers.into_iter().filter_map(|w| w.join().unwrap().then_some(())).count()
+        });
+        assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn cancelled_or_failed_readbacks_return_their_budget() {
+        let pending = AtomicU64::new(0);
+        let tickets: Vec<_> = (0..PT_MATERIAL_PENDING).map(|_| MaterialTicket::reserve(&pending).unwrap()).collect();
+        assert!(MaterialTicket::reserve(&pending).is_none());
+        drop(tickets);
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert!(MaterialTicket::reserve(&pending).is_some());
+    }
+}
+
+// The renderer records lists ahead and refits a TLAS in place. A CPU
+// build serial can change between two GPU consumers of one title batch.
+// Join the actual committed binding with the allocation, not that serial.
+// In addition to this proof pt_material checks the two title buffers,
+// camera, witness, epoch and visibility. The command list pins all owners.
+pub(crate) fn pt_material_scene_key(title:u64, bound:u64)->Option<(u64,u64)>{
+    let g=current(title)?;
+    (g.gpu==bound && pt_nonempty(bound)).then_some((g.allocation,bound))
+}
+
+/// Match the live title identifier with its current TLAS generation and retain
+/// every generation the list might reference. A missing association gets the
+/// pre-built empty TLAS. No user address is treated as a host address.
+pub(crate) fn pt_scene(list:&HostList, title:Option<u64>)->Option<(u64,u64)> {
+    let ready=made()?;
+    list.note_rt_read();
+    let pool=ready.copies.gpu;
+    if let Some(t)=title {
+        let held=readers(t);
+        if let Some(current)=held.first() {
+            let pair=(current.gpu,pool+current.range.as_ref().map_or(0,|r|r.at));
+            for g in held {keep_generation(list,g);}
+            return Some(pair);
+        }
+    }
+    list.keep(&ready.empty);
+    Some((ready.empty_gpu,pool))
+}
+
+pub(crate) fn pt_nonempty(gpu:u64)->bool{
+    gpu!=0 && made().is_some_and(|r|gpu!=r.empty_gpu)
+}
+
+/// A mirror guide must never interpret the fallback empty TLAS as a scene.
+pub(crate) fn pt_mirror_scene(list: &HostList, title: u64) -> Option<u64> {
+    let ready = made()?;
+    let (gpu, _) = pt_scene(list, Some(title))?;
+    (gpu != 0 && gpu != ready.empty_gpu && gpu.is_multiple_of(256)).then_some(gpu)
+}
 
 // ---- the pool ----
 
@@ -4118,6 +4559,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
+        if crate::rr::candidate::prefix::ownership::enabled(){l.pt_ow_as.store(true,std::sync::atomic::Ordering::Relaxed);}
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
@@ -5774,6 +6216,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        if crate::rr::candidate::prefix::ownership::enabled(){l.pt_ow_as.store(true,std::sync::atomic::Ordering::Relaxed);}
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
         let mut after = vec![uav_barrier()];
@@ -9237,4 +9680,128 @@ mod cpu_overhaul_tests {
         }
         r
     }
+}
+
+pub(crate) fn pt_visibility_samples(local:bool)->Option<[u32;16]> {
+    let ready=made()?;
+    let start=if local { PT_LOCAL_FIRST } else { PT_SUN_FIRST };
+    // SAFETY: aligned, disjoint ranges within the live Ready mapping. GPU
+    // increments may race these diagnostic snapshots. Never gates rendering.
+    Some(std::array::from_fn(|i|unsafe {
+        std::ptr::read_volatile((ready.counts_data as *const u32).add(start as usize+i))
+    }))
+}
+
+
+// Shifted into the existing u252 gap. Keep all 128 words available to
+// this probe. No title buffer is mapped or read on the CPU.
+const SUN_CLASS_FIRST: u32 = 32768 / 4;
+const _: () = assert!(COUNT_DWORDS <= SUN_CLASS_FIRST);
+const _: () = assert!(SUN_CLASS_FIRST + 128 <= POSITION_COUNTS_AT);
+const _: () = assert!(SUN_CLASS_FIRST + 128 <= COUNTS_DWORDS);
+const SUN_CLASS_HASH: &str = "1b665832ef2a0ca6";
+
+#[path="rt/pt_solar_far.rs"]
+pub(crate) mod pt_solar_far;
+#[path="rt/pt_local_meter.rs"]
+pub(crate) mod pt_local_meter;
+#[path="rt/pt_direct_di.rs"]
+pub(crate) mod pt_direct_di;
+#[path="rt/pt_active.rs"]
+mod pt_active;
+
+fn pt_class_mode() -> u8 {
+    if !crate::pt::sun() {
+        return 0;
+    }
+    crate::pt_config::get().core.sun_tiles as u8
+}
+
+fn pt_class_key(hash: &str) -> Option<(&'static str, &'static str)> {
+    let mode = pt_class_mode();
+    if mode == 0 || (mode == 1 && hash != SUN_CLASS_HASH) { return None; }
+    match hash {
+        "1b665832ef2a0ca6" => Some(("e716b74c4980885c0bbe14776a4691713869c46dd3965a043723e800f043c95b", "d005f7234e13a5ba7e34133bd56a01f07a434f8e946bca88e0cd77b892f28662")),
+        "1d44a723bdebbf27" => Some(("85df38bafa9fffb26164644ab374f8a5d7a9e4bd4576a65db78c157151022068", "67cd85209b808b4ce2eac9cabe16aef86237a86bd176d5a3abb38f03ed0b1991")),
+        "20b78ee12ecdb57d" => Some(("bfee269451211948212a5bf5db37d72805028d737397a48a8fa16589ecc56d82", "52fe2810a16fe5b5cb6d316cbca482e300ad15737f8b3a2bba3b393e210c78f0")),
+        "240cb516c1af0bc3" => Some(("47e2293fd373c47582834ffa42398e3b70a17a33098b6c631ef04b702e8a1575", "4f7e4ffc176ef92c061d1043ee698ca7b0fe149c1bdd79ee2bf51c0df12a117c")),
+        "31d703207b51549a" => Some(("978ddda7ad226878092276400824842735d8faa76d78b18880161fda9069da81", "d5d45c405c8174fcb2030dbf14c0b51b01fc8b38ab77ca5c6078e1f17e9728c2")),
+        "466ec41d3f9d24c0" => Some(("c98a0aafe35e786f0b806a612108dedfdb3dacf3f53fb1c4cf6c93735fd0a561", "b8990b8405e990fa60a5124ee171f4b482324ee2d3407d300f78a3034809bbfc")),
+        "56f3bf2d9388e5a7" => Some(("7c270a4667e61d4925973fcd650eddead859e3c9a049953b03f9c3194160f687", "b1aede580f1d6a7759ad41c7674b561f3e66536b023e7334ad5fadc9a3817cf9")),
+        "65de113e23fa4fdd" => Some(("449f86648b15a929536ea0369f5dc95a7b8e844eb102c5f8df09f2d961326c60", "f9153f1b030976887cc25a5f0fec18c58048b702d663fa0356d88b4bdb3768b8")),
+        "804b342cb4b9d1e9" => Some(("dcfb58b9e617a9354142899e1509cd7e24c54e8ec54944e59bb1673ce8aa41f7", "b4e89368739f05808fc803fba59b68f9b953cf9cab656726cbcfc0dc0bb093d3")),
+        "922e1d0ee1e19a85" => Some(("41150d1a919a76b5674a4dedb55ce99c3fc0be5c849b5baf1909fd3607e32259", "b10facb77412efcbf4d8864fc7cd9ef16cba9b85cf2d54ceea778ac7fe1c6a00")),
+        "ab5455fc6abb804f" => Some(("457c880525783653c108b8a2abf2bdd381d2a19fc9f1aefed1be4d654e826273", "ba900c7524614cebd5a7320e948403698b76b5cf9f826e4a6c1831cca2910a19")),
+        "abd7a22106898c66" => Some(("33024b4d79b237a1a17d7eeb6ff6f6238dfd24a68a86a0cfb3af6fa0a0681b39", "05e7298907469284f35f272324ef257ad98a525c5d461d31e78d9aa4462adb73")),
+        "b4b0427232707598" => Some(("1e39ba4afd9da883291cfe54fee291a2cc7e97a5be1fdd816d0c784a17448690", "95fd01e758a62382f94459c085ee5370250d195dba6693f32dff6d989acb16b2")),
+        "be6ce5d849d51127" => Some(("d66ca5009575029b8d4d929f36fc0ec60403c3ef9c3e5f7f46bcf5ff4389edc7", "97be454263715f5f8444546090cc6d38daf6502da2e34faf8d6987d04bd4b15c")),
+        "ce79e9eba7ae0348" => Some(("f322d7055dd86e44e412cbb78ae05892bf6e595aa588a2a31dc95fa50b420546", "2f57476a7410cb5448a60df48a2631d07b92d816139391360ec9f296b556852a")),
+        "d7db57731ada919b" => Some(("62dd184e5163b11e5c9526481d77c1e069933deec71aa677c54615cbf0f9f14f", "941e4816ceff365165632607ae108ba4d0780e23f7ddab882e7d2747878654e4")),
+        "f133e35efed2a48a" => Some(("c91255ff1167f099983ae37c8327f7e83dfab010c374cb973d540d97d4d800ab", "f4ac9ec19f3c000078cb7b3967d12514140e836ce87b371745edb8fc82db0da5")),
+        "fa0bd10a35bfef3c" => Some(("81e07dfce75ab205776570a92b77d400cc1dd339aa05bda63fdd0441bc33a102", "97da58448b93089a4a65d313531dc7c854274ad651a2977740362a4027cd341a")),
+        _ => None,
+    }
+}
+
+// Pipeline creation can precede RT initialization. In that case ensure a
+// private committed sink exists before accepting any overlay. This avoids
+// dropping a title dispatch if it runs earlier than the normal RT counter
+// buffer. No call to rt::ready or a builder hook from PSO construction.
+struct PtClassSink {
+    _resource: ID3D12Resource,
+    gpu: u64,
+}
+// SAFETY: D3D12 resources are free-threaded. Only an immutable GPU VA is shared.
+unsafe impl Send for PtClassSink {}
+unsafe impl Sync for PtClassSink {}
+static PT_CLASS_SINK: std::sync::OnceLock<Option<PtClassSink>> = std::sync::OnceLock::new();
+
+pub(crate) fn pt_class_early(hash: &str) -> Option<u64> {
+    pt_class_key(hash)?;
+    Some(PT_CLASS_SINK.get()?.as_ref()?.gpu)
+}
+
+pub(crate) fn pt_class_shader(hash: &str, original: &[u8]) -> Option<(std::sync::Arc<[u8]>,bool)> {
+    let (before, after) = pt_class_key(hash)?;
+    if blake3::hash(original) != blake3::Hash::from_hex(before).ok()? {
+        tracing::warn!(hash, "PT_TILES source mismatch");
+        return None;
+    }
+    let dir = std::path::PathBuf::from(std::env::var_os("LARP_SHADER_REPLACE")?);
+    let (bytes,ray) = if pt_class_mode()>=3 && pt_active::is_active(hash) {
+        pt_active::shader(&dir,hash,before,pt_class_mode())?
+    } else {
+        let path = dir.join("sun-classes").join(format!("{hash}.dxil"));
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() < 32 || &bytes[..4] != b"DXBC" || blake3::hash(&bytes) != blake3::Hash::from_hex(after).ok()? {
+            tracing::warn!(hash, "PT_TILES probe mismatch");
+            return None;
+        }
+        (bytes.into(),false)
+    };
+    if counters().is_none() {
+        PT_CLASS_SINK.get_or_init(|| {
+            let (resource, _) = host()?.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(COUNTS_DWORDS) * 4)?;
+            // SAFETY: committed, zeroed, process-lifetime fallback UAV.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            (gpu != 0).then_some(PtClassSink { _resource: resource, gpu })
+        }).as_ref()?;
+    }
+    Some((bytes,ray))
+}
+
+pub(crate) fn pt_class_log(rr: u64) {
+    if pt_class_mode() == 0 { return; }
+    let Some(ready) = made() else { return; };
+    // SAFETY: aligned, bounded, live diagnostic words. These totals race
+    // increments just as the other PT counters do. Never use as a fence.
+    let read = |i: usize| unsafe {
+        std::ptr::read_volatile((ready.counts_data as *const u32).add(SUN_CLASS_FIRST as usize + i))
+    };
+    if pt_class_mode()>=3 {pt_active::read(rr,ready);}
+    let counts: [u32; 25] = std::array::from_fn(read);
+    let groups: [u32; 25] = std::array::from_fn(|i| read(25 + i));
+    let calls = read(50);
+    let classes: [u32; 18] = std::array::from_fn(|i| read(64 + i));
+    tracing::info!(rr, calls, ?counts, ?groups, ?classes, "PT_TILES sample");
 }

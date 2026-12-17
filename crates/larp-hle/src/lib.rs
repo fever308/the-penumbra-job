@@ -17,6 +17,7 @@ pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
 pub mod population;
+pub mod pt_reflections;
 mod registry;
 pub mod rainrange;
 pub mod runtime;

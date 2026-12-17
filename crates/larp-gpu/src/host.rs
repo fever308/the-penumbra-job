@@ -3121,6 +3121,8 @@ pub(crate) struct HostList {
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
     rt_write_epoch: AtomicU64,
+    pub(crate) pt_ow_as: std::sync::atomic::AtomicBool,
+    pt_ow_close: std::sync::atomic::AtomicU64,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -9645,6 +9647,8 @@ impl Host {
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 rt_write_epoch: AtomicU64::new(0),
+                pt_ow_as: std::sync::atomic::AtomicBool::new(false),
+                pt_ow_close: std::sync::atomic::AtomicU64::new(0),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
@@ -13088,6 +13092,7 @@ impl Host {
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends = SUBMIT_ENDS.take();
+        let mut ow_rows=crate::rr::candidate::prefix::ownership::enabled().then(||Vec::with_capacity(runs.len()));
         ends.clear();
         let (fill_waits, has_plans) = PLANNED.with_borrow(replay_plans);
         for (i, list) in runs.iter().enumerate() {
@@ -13140,6 +13145,7 @@ impl Host {
                 })
             });
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
+            if let Some(rows)=ow_rows.as_mut(){rows.push((send_title_list,repeat.again));}
             if let Some(batches) = folded {
                 list.layouts_submitted();
                 queue_barriers(&mut prelude, batches);
@@ -13390,6 +13396,7 @@ impl Host {
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let mut split_prelude = false;
+            let ow_begin=ow_rows.as_ref().map(|_|crate::rr::candidate::prefix::ownership::tick());
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -13444,6 +13451,8 @@ impl Host {
             if defer_sends_signal {
                 self.sends_at.store(mark, Ordering::Release);
             }
+            let ow_sent=ow_rows.as_ref().map(|_|crate::rr::candidate::prefix::ownership::tick());
+            let mut ow_index=0usize;
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs = Vec::new();
             let mut writes = Vec::new();
@@ -13464,6 +13473,26 @@ impl Host {
                             None => closed.push((copy.clone(), vec![range], from.clone())),
                         }
                     }
+                }
+                if let (Some(rows),Some(begin),Some(sent))=(&ow_rows,ow_begin,ow_sent) {
+                    // No graphics calls or tracing under the name table. The final
+                    // write bit also covers declared writable barrier transitions.
+                    let writes=list.named.try_lock().ok().map(|names|{
+                        let mut w=crate::rr::candidate::prefix::ownership::Writes::default();
+                        for (&ptr,n) in names.iter().filter(|(_,n)|n.write) {
+                            w.insert(ptr);
+                            w.insert(n._copy.texture.as_raw() as usize);
+                        }
+                        w
+                    });
+                    let (active,repeated)=rows.get(ow_index).copied().unwrap_or((false,true));
+                    crate::rr::candidate::prefix::ownership::submitted(crate::rr::candidate::prefix::ownership::Issue{
+                        id:list.id(),queue,batch:this_submission,index:ow_index,
+                        fence:marks.get(group).copied().unwrap_or(fence),
+                        close:list.pt_ow_close.load(Ordering::Relaxed),begin,sent,active,repeated,
+                        accel:list.pt_ow_as.load(Ordering::Relaxed),writes
+                    });
+                    ow_index+=1;
                 }
                 let deferred = list.deferred();
                 backs.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
@@ -13501,6 +13530,7 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
+        if ow_rows.is_some(){crate::rr::candidate::prefix::ownership::sync_gap();}
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if let Some(firsts) = &firsts {
@@ -14126,6 +14156,7 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
+        if crate::rr::candidate::prefix::ownership::enabled(){self.pt_ow_close.store(crate::rr::candidate::prefix::ownership::tick(),Ordering::Relaxed);}
         self.flush_pending_barriers();
         crate::query::close(self);
         self.card_budget_out();
@@ -14306,6 +14337,8 @@ impl HostList {
         }
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
+        self.pt_ow_as.store(false, Ordering::Relaxed);
+        self.pt_ow_close.store(0, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         if dirty & DIRTY_CARD_CONSTANTS != 0 {
             // Every submission of the list has run: return slabs to the global
@@ -17922,13 +17955,17 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let photo = crate::capture::photo::claim_pending();
         let diagnostic_capture = crate::capture::wanted(frame);
-        let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
+        let read_now = diagnostic_capture
+            || crate::capture::listed(frame)
+            || photo.is_some()
+            || crate::rt::pt_local_meter::wants_sync_readback(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
+            crate::rt::pt_local_meter::present_standalone(self, frame);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -18054,6 +18091,7 @@ impl Host {
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
+            let local_meter = crate::rt::pt_local_meter::record_present(self, copy, frame, slot.is_none());
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -18067,6 +18105,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(work) = local_meter {
+                work.on_submitted(flown);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -20000,7 +20041,15 @@ struct Fit {
 /// Sizes the frameless `hwnd` to the swap chain's aspect inside the monitor
 /// it is on, with the black backdrop over the rest of the monitor when that
 /// leaves bars; `None` if the monitor is not known. On the window's thread.
+fn pt_window_hidden() -> bool {
+    let lw = &crate::pt_config::get().live_window;
+    lw.hidden.is_on() && !lw.visible.is_on()
+}
+
 fn fit_borderless(hwnd: HWND) -> Option<Fit> {
+    if pt_window_hidden() {
+        return None;
+    }
     let _dpi = PerMonitorDpiAwareness::enter();
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -20132,7 +20181,12 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            if pt_window_hidden() {
+                tracing::info!("PT lab: concealed capture window for stability validation");
+                WS_OVERLAPPEDWINDOW
+            } else {
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE
+            },
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             rect.right - rect.left,

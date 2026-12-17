@@ -6878,3 +6878,46 @@ mod arena_tests {
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
     }
 }
+
+// Snapshot metadata only. Called with this source slot's made lock held,
+// in the same order as HostHeap::make_from -> hold -> with_registry.
+// Never trigger a texture upload, create a texture, follow title resource
+// pointers, or dereference a light buffer.
+pub(crate) fn pt_projection_source(
+    handle: u64,
+    view: &View,
+) -> Result<(ID3D12Resource, [u32; 10]), &'static str> {
+    use std::sync::atomic::Ordering::Acquire;
+    let View::Placed(false, resource, desc) = view else { return Err("not-placed-srv"); };
+    let at = address(desc);
+    if resource[0] == BUFFER || !crate::mips::is_handle(at) { return Err("not-immutable-mip"); }
+    if held().contains_key(&handle) { return Err("held"); }
+    with_registry(|r| {
+        if r.lingering.contains_key(&handle) || r.waiting.get(&at).is_some_and(|v| !v.is_empty()) {
+            return Err("released-or-changing");
+        }
+        let shown = r.by_handle.get(&handle).ok_or("not-shown")?;
+        let key = crate::resource::placed_desc_key(resource);
+        if shown.address != at || shown.key != key || shown.view[..] != desc[..10] {
+            return Err("shown-mismatch");
+        }
+        let old = r.by_address.get(&at)
+            .and_then(|v| v.iter().find(|(h, _)| *h == handle))
+            .map(|(_, texture)| texture).ok_or("no-reverse-link")?;
+        let entry = r.entries.get(&at).ok_or("not-current")?;
+        if entry.key != key || !Arc::ptr_eq(&entry.hosted, old) { return Err("replaced"); }
+        let found = find_entry(Some(entry), at, key, desc);
+        if found.clamped { return Err("levels-clamped"); }
+        let (h, words) = found.texture.map_err(|_| "missing")?;
+        if h.kind != MIP_HANDLE || h.left.load(Acquire) || h.entries.load(Acquire) == 0 {
+            return Err("stale");
+        }
+        let sent = h.sent.load(Acquire);
+        if sent == 0 || sent > crate::host::finished() || !h.ready() || !h.settled() {
+            return Err("upload-incomplete");
+        }
+        if h.rest().0 != SHADER_READ.0 { return Err("aliasable-or-writable"); }
+        let resource = h.made.get().and_then(|v| v.as_ref()).ok_or("not-made")?;
+        Ok((resource.0.clone(), words))
+    })
+}

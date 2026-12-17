@@ -59,6 +59,22 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("larp.wndproc");
 
+/// Keep unattended, scripted PT comparisons off the interactive desktop. Leave
+/// the title window visible to the renderer so its ordinary swap chain is used.
+fn pt_lab_window(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i32, i32) {
+    let lw = &larp_gpu::pt_config::get().live_window;
+    if parent.is_null()
+        && lw.hidden.is_on()
+        && !lw.visible.is_on()
+        && std::env::var("LARP_INPUT_SCRIPT").is_ok()
+    {
+        tracing::info!("PT lab: positioning scripted test window offscreen");
+        (ex_style | wm::WS_EX_NOACTIVATE, -24000, -24000)
+    } else {
+        (ex_style, x, y)
+    }
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -74,6 +90,7 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, x, y) = pt_lab_window(parent, ex_style, x, y);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -100,6 +117,7 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, x, y) = pt_lab_window(parent, ex_style, x, y);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(

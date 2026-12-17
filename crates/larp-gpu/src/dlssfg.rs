@@ -409,6 +409,28 @@ pub struct Camera {
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
+type ViewportSelector = fn(usize) -> Option<(u32, Camera)>;
+static PT_SLOTS: OnceLock<ViewportSelector> = OnceLock::new();
+
+/// Independent from frame generation. Used only to validate camera
+/// viewport selectors on different recording threads for PT-RR.
+pub fn set_pt_selectors(read: fn(usize) -> Option<(u32, Camera)>) {
+    let _ = PT_SLOTS.set(read);
+}
+
+pub(crate) fn pt_selected(which: usize) -> Option<(u32, Camera)> {
+    if which > 1 {
+        return None;
+    }
+    PT_SLOTS.get()?(which)
+}
+
+/// Independent observation on the thread recording the FFX dispatch.
+/// Never touches frame-generation scheduling or late-input state.
+pub(crate) fn pt_viewport() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
@@ -1095,6 +1117,15 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::from_parameters(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    pub(crate) fn from_parameters(
+        camera: &Camera,
+        planes: [f32; 2],
+        dispatched_fov: f32,
+        inverted: bool,
+    ) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1117,9 +1148,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatched_fov))) {
             return None;
         }
         let to_world = [
@@ -1138,7 +1169,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))

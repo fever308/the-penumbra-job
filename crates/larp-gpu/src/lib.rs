@@ -57,6 +57,9 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
 pub mod framewarp;
+mod pt;
+pub mod pt_config;
+mod pt_material;
 pub mod rr;
 pub(crate) mod mip_bias;
 pub mod ffx;
@@ -148,6 +151,16 @@ pub mod wcdemand;
 mod writers;
 
 pub use draw::world_drawn_for;
+pub use rt::pt_sharc::{
+    cycle_live_mode as pt_live_toggle, live_mode as pt_live_mode,
+    set_live_mode as pt_set_live_mode,
+};
+
+/// Enables or disables indirect dispatch splitting for full-resolution (`1920x1088`)
+/// direct reflection compute passes (`larp_hle::pt_reflections`).
+pub fn set_full_reflections_indirect_split(on: bool) {
+    indirect::set_full_sr_split(on);
+}
 pub use host::{
     alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,

@@ -571,6 +571,19 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// Private PT-only scene token and material UAV. Not part of guest tables.
+    pub(crate) pt_upload: bool,
+    pub(crate) pt_material: Option<(crate::pt_material::Role, u32, u32)>,
+    pub(crate) pt_projection_samplers: u32,
+    /// Optional private b247 sunlight check, followed by a t248 root AS.
+    pub(crate) pt_solar: Option<(u32,bool)>,
+    pub(crate) rr_auto: Option<u32>,
+    /// Opt-in private `u244 space1` primary local-light counterfactual meter UAV.
+    pub(crate) pt_local_meter: Option<u32>,
+    /// Opt-in private `SRV(t244, space1, numDescriptors = 2)` descriptor table for direct-DI outputs.
+    pub(crate) pt_direct_di: Option<u32>,
+    /// Additional lab compute stage for validated, private ray tickets.
+    pub(crate) pt_near: Option<ID3D12PipelineState>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     /// Promoted static table CBVs: (table root parameter, table entry index, ours).
@@ -1305,6 +1318,14 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
+                pt_upload: false,
+                pt_material: None,
+                rr_auto: None,
+                pt_local_meter: None,
+                pt_direct_di: None,
+                pt_projection_samplers: 0,
+                pt_solar: None,
+                pt_near: None,
                 root_cbvs: Vec::new(),
                 promoted_cbvs: Vec::new(),
                 promoted_srvs: Vec::new(),
@@ -1665,6 +1686,9 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            if matches!(stage.shader.hash.as_str(), "2dc364df5d3278b8" | "940c2635dc1312f4") {
+                stage.pt_projection_samplers = projection_sampler_codes(&t.static_samplers);
+            }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -1699,6 +1723,297 @@ impl HostPipeline {
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
+        let mut can_fallback=can_fallback;
+        if compute.is_some() && crate::pt::diffuse() && bound.len()==1 &&
+            (bound[0].shader.hash.as_str()=="9f1e01df5796c330" || crate::pt_material::has(&bound[0].shader.hash)) {
+             tracing::info!(hash=%bound[0].shader.hash,params=params.len(),cost=root_param_dwords(&params),
+                 ?lean,fallback,user=?bound[0].user_data,srvs=?bound[0].root_srvs,uavs=?bound[0].root_uavs,
+                 "PT_MATERIAL signature");
+        }
+        if compute.is_some() && !fallback && lean == LeanStages::None && bound.len()==1
+            && let Some((role,code)) = crate::pt_material::overlay(&bound[0].shader.hash,dxils[0].as_deref()?)
+            && let Some(extra)=Some(if role==crate::pt_material::Role::Gather && crate::pt_material::replay(){3}else{2*u32::from(role==crate::pt_material::Role::Witness && crate::pt_material::witnessed())})
+            && let Some(env)=Some(role==crate::pt_material::Role::Gather && crate::pt_material::environment())
+            && let Some((upload,expected))=pt_binding_cost(root_param_dwords(&params)+extra+2*u32::from(env),bound[0].user_data)
+        {
+            let param=params.len() as u32;
+            if upload {
+                pt_upload_user(&mut params,&mut bound[0])?;
+            }
+            let slot=u32::from(crate::rt::SLOT_MATERIAL);
+            // A CBV in place of four DWORDs buys a second descriptor.
+            // Total signature cost is unchanged between both lab variants.
+            let expanded=env && crate::pt_material::expanded();
+            if expanded {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType:D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous:D3D12_ROOT_PARAMETER1_0 {Descriptor:D3D12_ROOT_DESCRIPTOR1{
+                        ShaderRegister:slot,RegisterSpace:1,
+                        Flags:D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                    }},
+                    ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+                });
+            } else {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous:D3D12_ROOT_PARAMETER1_0 {Constants:D3D12_ROOT_CONSTANTS {
+                    ShaderRegister:slot,RegisterSpace:1,Num32BitValues:1+extra,
+                }},
+                ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+            });
+            }
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType:D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous:D3D12_ROOT_PARAMETER1_0 {Descriptor:D3D12_ROOT_DESCRIPTOR1{
+                    ShaderRegister:slot,RegisterSpace:1,Flags:D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                }},
+                ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+            });
+            if env {
+                for register in 246..(if expanded {248} else {247}) {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType:D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous:D3D12_ROOT_PARAMETER1_0 { Descriptor:D3D12_ROOT_DESCRIPTOR1{
+                        ShaderRegister:register, RegisterSpace:1, Flags:D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    }},
+                    ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
+            }
+            debug_assert_eq!(expected,root_param_dwords(&params));
+            bound[0].pt_material=Some((role,param,param+1));
+            dxils[0]=Some(code);
+            can_fallback=true;
+        }
+        // Optional directional overlay. It leaves guest values unchanged.
+        // A query variant can move the existing b0 words to an immutable
+        // CBV to fit a private flag, acceleration structure and counters.
+        if compute.is_some() && !fallback && lean == LeanStages::None && bound.len() == 1
+            && bound[0].pt_material.is_none()
+            && !bound[0].translated().replaced
+            && !bound[0].root_uavs.iter().any(|&(slot, _)| slot == larp_shader::emit::sites::SLOT_RT_COUNTS)
+            && let Some(original) = dxils[0].as_deref()
+            && let Some((code,ray)) = crate::rt::pt_class_shader(&bound[0].shader.hash, original)
+        {
+            let cost = root_param_dwords(&params);
+            let far=ray && crate::rt::pt_solar_far::profile(&bound[0].shader.hash,&code);
+            let plan = if far {
+                // b247's extra tag, t249, t250 and the u247 ring view.
+                pt_binding_cost(cost+9,bound[0].user_data).filter(|p|
+                    cost==62 && matches!(bound[0].user_data,Some((_,12))) && *p==(true,64))
+            } else if ray {
+                pt_binding_cost(cost+2,bound[0].user_data)
+            } else if cost+2 <= larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+                Some((false,cost+2))
+            } else {None};
+            let fits=plan.is_some();
+            tracing::info!(hash = %bound[0].shader.hash, cost, fits, ray, "PT_TILES overlay");
+            if let Some((upload,expected))=plan {
+                if upload {pt_upload_user(&mut params,&mut bound[0])?;}
+                if ray {
+                    let flag=params.len() as u32;
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                        Anonymous:D3D12_ROOT_PARAMETER1_0 { Constants:D3D12_ROOT_CONSTANTS{
+                            ShaderRegister:247,RegisterSpace:1,Num32BitValues:1+u32::from(far),
+                        }},
+                        ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+                    });
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType:D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        Anonymous:D3D12_ROOT_PARAMETER1_0 { Descriptor:D3D12_ROOT_DESCRIPTOR1{
+                            ShaderRegister:248,RegisterSpace:1,
+                            Flags:D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        }},
+                        ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+                    });
+                    if far {
+                        for (kind,slot) in [(D3D12_ROOT_PARAMETER_TYPE_SRV,249u32),
+                                            (D3D12_ROOT_PARAMETER_TYPE_SRV,250),
+                                            (D3D12_ROOT_PARAMETER_TYPE_UAV,247)] {
+                            params.push(D3D12_ROOT_PARAMETER1 {
+                                ParameterType:kind,
+                                Anonymous:D3D12_ROOT_PARAMETER1_0 { Descriptor:D3D12_ROOT_DESCRIPTOR1{
+                                    ShaderRegister:slot, RegisterSpace:1,
+                                    Flags:D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                }},
+                                ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+                            });
+                        }
+                        crate::rt::pt_solar_far::arm(&code);
+                    }
+                    bound[0].pt_solar=Some((flag,far));
+                }
+                let slot = larp_shader::emit::sites::SLOT_RT_COUNTS;
+                let param = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(slot), RegisterSpace: 1,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    }},
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+                bound[0].root_uavs.push((slot, param));
+                debug_assert_eq!(root_param_dwords(&params),expected);
+                dxils[0] = Some(code);
+                can_fallback = true;
+            }
+        }
+        if compute.is_some() && !fallback && lean == LeanStages::None && bound.len()==1
+            && bound[0].pt_material.is_none() && bound[0].pt_solar.is_none()
+            && crate::rr::auto::accepts(&bound[0].shader.hash,bound[0].translated().replaced)
+            && let Some(original)=dxils[0].as_deref()
+            && let Some(code)=crate::rr::auto::overlay(&bound[0].shader.hash,original)
+        {
+            let cost=root_param_dwords(&params);
+            let fit=pt_binding_cost(cost,bound[0].user_data);
+            tracing::info!(id=%bound[0].shader.hash,cost,?fit,"PT_RR_AUTO overlay");
+            if let Some((upload,expected))=fit {
+                if upload {pt_upload_user(&mut params,&mut bound[0])?;}
+                let param=params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous:D3D12_ROOT_PARAMETER1_0 {Constants:D3D12_ROOT_CONSTANTS {
+                        ShaderRegister:247,RegisterSpace:1,Num32BitValues:1,
+                    }},
+                    ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+                });
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType:D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous:D3D12_ROOT_PARAMETER1_0 {Descriptor:D3D12_ROOT_DESCRIPTOR1{
+                        ShaderRegister:247,RegisterSpace:1,Flags:D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    }},
+                    ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+                });
+                debug_assert_eq!(root_param_dwords(&params),expected);
+                bound[0].rr_auto=Some(param);
+                dxils[0]=Some(code);
+                can_fallback=true;
+            }
+        }
+        // Opt-in primary local-light counterfactual meter (`LARP_PT_LOCAL_METER=identity|active`).
+        // Strictly scoped to the 4 approved core TL_PS graphics pixel shaders; zero cost when unset.
+        if compute.is_none()
+            && !fallback
+            && lean == LeanStages::None
+            && !quad
+            && crate::rt::pt_local_meter::enabled()
+            && let Some((ps_idx, ps_stage)) = bound.iter().enumerate().find(|(_, s)| s.shader.stage == "pixel")
+            && !ps_stage.translated().replaced
+            && !ps_stage.root_uavs.iter().any(|&(slot, _)| slot == crate::rt::pt_local_meter::SLOT)
+            && let Some(original) = dxils.get(ps_idx).and_then(|o| o.as_deref())
+            && let Some(code) = crate::rt::pt_local_meter::overlay(&ps_stage.shader.hash, original)
+        {
+            let cost = root_param_dwords(&params);
+            let total = cost.saturating_add(2);
+            if total <= larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+                let param = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(crate::rt::pt_local_meter::SLOT),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                });
+                bound[ps_idx].pt_local_meter = Some(param);
+                dxils[ps_idx] = Some(code);
+                can_fallback = true;
+                tracing::info!(
+                    hash = %bound[ps_idx].shader.hash,
+                    mode = crate::rt::pt_local_meter::mode_name(),
+                    cost,
+                    total,
+                    param,
+                    slot = crate::rt::pt_local_meter::SLOT,
+                    "PT_LOCAL_METER graphics PSO armed"
+                );
+            } else {
+                tracing::warn!(
+                    hash = %bound[ps_idx].shader.hash,
+                    cost,
+                    total,
+                    limit = larp_shader::emit::ROOT_SIGNATURE_DWORDS,
+                    "PT_LOCAL_METER skipped: root signature would exceed 64 DWORDs"
+                );
+            }
+        }
+        // Opt-in Unified Primary Direct Lighting PT (`LARP_PT_DIRECT_DI=1`) and/or unpinned
+        // dev TL_PS override folder (`LARP_PT_TLPS_OVERRIDE_DIR`). Scoped strictly to the 4
+        // target TL_PS graphics pixel shaders; zero cost when unset.
+        if compute.is_none()
+            && !fallback
+            && lean == LeanStages::None
+            && !quad
+            && (crate::rt::pt_direct_di::enabled() || crate::rt::pt_direct_di::override_dir().is_some())
+            && let Some((ps_idx, ps_stage)) = bound.iter().enumerate().find(|(_, s)| s.shader.stage == "pixel")
+            && !ps_stage.translated().replaced
+            && crate::rt::pt_direct_di::is_target_hash(&ps_stage.shader.hash)
+        {
+            let hash = ps_stage.shader.hash.clone();
+            let meter_active = bound[ps_idx].pt_local_meter.is_some() || crate::rt::pt_local_meter::enabled();
+            if crate::rt::pt_direct_di::enabled() {
+                if meter_active {
+                    crate::rt::pt_direct_di::warn_meter_collision_once(&hash);
+                } else {
+                    let cost = root_param_dwords(&params);
+                    let total = cost.saturating_add(1);
+                    if total <= larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                            NumDescriptors: crate::rt::pt_direct_di::TL_PS_SRV_COUNT,
+                            BaseShaderRegister: crate::rt::pt_direct_di::TL_PS_BASE_SRV,
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                            OffsetInDescriptorsFromTableStart: 0,
+                        }));
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                        let param = params.len() as u32;
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                    NumDescriptorRanges: 1,
+                                    pDescriptorRanges: range,
+                                },
+                            },
+                            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                        });
+                        bound[ps_idx].pt_direct_di = Some(param);
+                        if let Some(code) = crate::rt::pt_direct_di::overlay(&hash) {
+                            dxils[ps_idx] = Some(code);
+                        }
+                        can_fallback = true;
+                        tracing::info!(
+                            %hash,
+                            cost,
+                            total,
+                            param,
+                            base_srv = crate::rt::pt_direct_di::TL_PS_BASE_SRV,
+                            count = crate::rt::pt_direct_di::TL_PS_SRV_COUNT,
+                            space = ROOT_CBV_SPACE,
+                            "PT_DIRECT_DI graphics PSO armed"
+                        );
+                    } else {
+                        tracing::warn!(
+                            %hash,
+                            cost,
+                            total,
+                            limit = larp_shader::emit::ROOT_SIGNATURE_DWORDS,
+                            "PT_DIRECT_DI skipped: root signature would exceed 64 DWORDs (fail-closed)"
+                        );
+                    }
+                }
+            } else if !meter_active && let Some(code) = crate::rt::pt_direct_di::overlay(&hash) {
+                // Standalone dev TL_PS override (e.g., QA probe with no extra root binding).
+                dxils[ps_idx] = Some(code);
+                can_fallback = true;
+            }
+        }
         let root_dwords = root_param_dwords(&params);
         let can_reduce = bound.iter().any(|stage| !stage.lean && stage.translated().host.has_promotions());
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
@@ -1820,6 +2135,26 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            if let [stage]=bound.as_mut_slice()
+                && matches!(stage.pt_material,Some((crate::pt_material::Role::Producer{..},_,_)))
+                && let Some(blob)=crate::pt_material::near_shader(&stage.shader.hash)
+            {
+                let secondary = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: the identical root signature is retained by HostPipeline.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode:blob.as_ptr().cast(), BytecodeLength:blob.len() },
+                    ..Default::default()
+                };
+                // SAFETY: DXIL lives through CreateComputePipelineState. No changes
+                // to guest shader binaries, cached descriptions or resource layouts.
+                match unsafe {host.device.CreateComputePipelineState::<ID3D12PipelineState>(&secondary)} {
+                    Ok(slice)=>{
+                        tracing::info!(id=%stage.shader.hash,"PT_NEAR material replay ready");
+                        stage.pt_near=Some(slice);
+                    }
+                    Err(err)=>tracing::warn!(id=%stage.shader.hash,?err,"PT_NEAR replay PSO declined"),
+                }
+            }
             let group_base = bound.first().and_then(|stage| {
                 let (param, _) = stage.user_data?;
                 let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
@@ -2586,6 +2921,14 @@ mod tests {
         Stage {
             shader,
             user_data: Some((0, 8)),
+            pt_upload: false,
+            pt_material: None,
+            rr_auto: None,
+            pt_local_meter: None,
+            pt_direct_di: None,
+            pt_projection_samplers: 0,
+            pt_solar: None,
+            pt_near: None,
             root_cbvs: vec![(1, 1)],
             promoted_cbvs: vec![(2, 0, 2)],
             root_srvs: vec![
@@ -3307,4 +3650,232 @@ mod tests {
         };
         assert_ne!(k1, k14);
     }
+}
+
+#[cfg(test)]
+mod pt_root_tests {
+    use super::*;
+    #[test]
+    fn pt_material_compress_only_known_user_data() {
+        assert_eq!(pt_binding_cost(64, Some((0,16))), Some((true,53)));
+        assert_eq!(pt_binding_cost(62+2, Some((0,12))), Some((true,57)));
+        assert_eq!(pt_binding_cost(52+2, Some((0,12))), Some((false,57)));
+        assert_eq!(pt_binding_cost(61, Some((0,16))), Some((false,64)));
+        assert_eq!(pt_binding_cost(64, Some((4, 4))), None);
+        assert_eq!(pt_binding_cost(64, None), None);
+        assert_eq!(pt_binding_cost(65, Some((0,65))), None);
+        assert_eq!(pt_binding_cost(64, Some((0, 5))), Some((true,64)));
+    }
+
+    #[test]
+    fn pt_local_meter_graphics_root_signature_fits_and_serializes() {
+        // Exact tiled-lighting graphics layout:
+        // VS (1d7b/23f7/25eb/72c7): b0 space0 (12 dw) + t252 space1 table (1 dw) = 13 dw
+        // PS (1cd9/48e7/0199/e3bc): b0 space0 (17 dw) + 2 CBVs (4 dw) + 5 SRVs (10 dw)
+        //                           + t252 space1 table (1 dw) + space2 SRV bundle (1 dw) = 33 dw
+        // + PT_LOCAL_METER u244 space1 pixel root UAV (2 dw) => 48 dw <= 64 dw.
+        let r_vs_tables = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: u32::from(larp_shader::emit::SLOT_TABLES),
+            RegisterSpace: ROOT_CBV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let r_ps_tables = r_vs_tables;
+        let r_ps_bundle = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 46,
+            BaseShaderRegister: 0,
+            RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let consts = |n: u32, vis| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: USER_DATA_SPACE, Num32BitValues: n },
+            },
+            ShaderVisibility: vis,
+        };
+        let table = |r: &D3D12_DESCRIPTOR_RANGE1, vis| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: r },
+            },
+            ShaderVisibility: vis,
+        };
+        let desc_p = |kind, reg: u32, flags, vis| D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: reg, RegisterSpace: ROOT_CBV_SPACE, Flags: flags },
+            },
+            ShaderVisibility: vis,
+        };
+        let static_f = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+        let vol_f = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        let ps = D3D12_SHADER_VISIBILITY_PIXEL;
+        let vs = D3D12_SHADER_VISIBILITY_VERTEX;
+        let params = [
+            consts(12, vs),
+            table(&r_vs_tables, vs),
+            consts(17, ps),
+            desc_p(D3D12_ROOT_PARAMETER_TYPE_CBV, 128, static_f, ps),
+            desc_p(D3D12_ROOT_PARAMETER_TYPE_CBV, 129, static_f, ps),
+            desc_p(D3D12_ROOT_PARAMETER_TYPE_SRV, 128, static_f, ps),
+            desc_p(D3D12_ROOT_PARAMETER_TYPE_SRV, 129, static_f, ps),
+            desc_p(D3D12_ROOT_PARAMETER_TYPE_SRV, 130, static_f, ps),
+            desc_p(D3D12_ROOT_PARAMETER_TYPE_SRV, 131, static_f, ps),
+            desc_p(D3D12_ROOT_PARAMETER_TYPE_SRV, 132, static_f, ps),
+            table(&r_ps_tables, ps),
+            table(&r_ps_bundle, ps),
+            desc_p(D3D12_ROOT_PARAMETER_TYPE_UAV, u32::from(crate::rt::pt_local_meter::SLOT), vol_f, ps),
+        ];
+        assert_eq!(root_param_dwords(&params), 48);
+        assert!(root_param_dwords(&params) <= larp_shader::emit::ROOT_SIGNATURE_DWORDS);
+
+        let mut flags = root_flags(false, false, true, false, false);
+        let heap_flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        let probe = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { Flags: heap_flags, ..Default::default() },
+            },
+        };
+        // SAFETY: empty root signature probe.
+        if unsafe { D3D12SerializeVersionedRootSignature(&probe, &mut None, None) }.is_err() {
+            flags &= !heap_flags;
+        }
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: flags,
+                },
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut err: Option<ID3DBlob> = None;
+        // SAFETY: stack-live root signature description.
+        let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) };
+        assert!(res.is_ok(), "PT_LOCAL_METER graphics root signature serialization failed: {res:?}");
+        assert!(blob.is_some());
+    }
+
+    #[test]
+    fn pt_direct_di_tl_ps_root_signature_fits_58_of_64_and_serializes() {
+        let ps = D3D12_SHADER_VISIBILITY_PIXEL;
+        let r_direct = [D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: crate::rt::pt_direct_di::TL_PS_SRV_COUNT,
+            BaseShaderRegister: crate::rt::pt_direct_di::TL_PS_BASE_SRV,
+            RegisterSpace: ROOT_CBV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            OffsetInDescriptorsFromTableStart: 0,
+        }];
+        let mut params = Vec::new();
+        // Simulate 57 live baseline DWORDs (e.g., 57 root constants across 2 params: 32 + 25).
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 32 },
+            },
+            ShaderVisibility: ps,
+        });
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 1, RegisterSpace: 0, Num32BitValues: 25 },
+            },
+            ShaderVisibility: ps,
+        });
+        assert_eq!(root_param_dwords(&params), 57);
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: r_direct.as_ptr(),
+                },
+            },
+            ShaderVisibility: ps,
+        });
+        assert_eq!(root_param_dwords(&params), 58);
+        assert!(root_param_dwords(&params) <= larp_shader::emit::ROOT_SIGNATURE_DWORDS);
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                },
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        // SAFETY: stack-live root signature description.
+        let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, None) };
+        assert!(res.is_ok(), "PT_DIRECT_DI graphics root signature serialization failed: {res:?}");
+        assert!(blob.is_some());
+    }
+}
+
+fn pt_upload_user(params:&mut [D3D12_ROOT_PARAMETER1],stage:&mut Stage)->Option<()> {
+    // The ordinary compute b0 DWORDs and the CBV have the same ABI.
+    // Keep the cache intact. Only exact, validated overlays need this.
+    let (index, _)=stage.user_data?;
+    let user=params.get_mut(index as usize)?;
+    debug_assert!(user.ParameterType==D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+    *user=D3D12_ROOT_PARAMETER1 {
+        ParameterType:D3D12_ROOT_PARAMETER_TYPE_CBV,
+        Anonymous:D3D12_ROOT_PARAMETER1_0 {Descriptor:D3D12_ROOT_DESCRIPTOR1{
+            ShaderRegister:0,RegisterSpace:USER_DATA_SPACE,
+            Flags:D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        }},
+        ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+    };
+    stage.pt_upload=true;
+    Some(())
+}
+
+// b247 takes one DWORD. The raw cache u247 takes two. If necessary, use a
+// 256-byte aligned list-local b0 upload in place of the existing inline data.
+fn pt_binding_cost(cost:u32,user:Option<(u32,u32)>)->Option<(bool,u32)> {
+    let limit=larp_shader::emit::ROOT_SIGNATURE_DWORDS;
+    let direct=cost.checked_add(3)?;
+    if direct<=limit {return Some((false,direct));}
+    let (_,words)=user?;
+    if !(5..=64).contains(&words) { return None; }
+    let compressed=cost.checked_sub(words)?.checked_add(5)?;
+    (compressed<=limit).then_some((true,compressed))
+}
+
+// Optional host integration. Use the active, effective gather static
+// samplers in register order. Empty or mismatched values grant no proof.
+// Encodes only sampler equivalence for the diagnostic upload's word 98.
+// It supplies no texture authorization or resource lifetime guarantee.
+fn projection_sampler_codes(active: &[larp_shader::emit::StaticSampler]) -> u32 {
+    fn code(s: &larp_shader::emit::StaticSampler) -> u32 {
+        if s.min_lod != 0.0 || s.max_lod != 12.0 || s.mip_lod_bias != 0.0
+            || s.max_anisotropy != 1 || s.comparison != 1 || s.border != 0
+        {
+            return 0;
+        }
+        match (s.filter, s.address) {
+            (21, [3, 3, 3]) => 1,
+            (21, [4, 4, 4]) => 2,
+            (20, [3, 3, 3]) => 3,
+            (21, [1, 1, 1]) => 4,
+            _ => 0,
+        }
+    }
+    active.first().map_or(0, code) | (active.get(1).map_or(0, code) << 4)
 }

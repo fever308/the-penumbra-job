@@ -13,6 +13,7 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod pt_env_lock;
 mod rain;
 mod run;
 mod shader;

@@ -16,6 +16,7 @@ larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }
 larp-hle = { path = "crates/larp-hle" }
 larp-gpu = { path = "crates/larp-gpu" }
+larp-pt-contract = { path = "crates/larp-pt-contract" }
 larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }

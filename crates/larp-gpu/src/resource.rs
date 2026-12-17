@@ -1555,6 +1555,28 @@ pub(crate) fn cast_at(
     }
 }
 
+/// Identify a cast only if the existing host copy already supports it.
+/// Diagnostic counterpart to cast_at. No slot, heap, or copy creation.
+/// No guest pointer escapes the target table lock.
+pub(crate) fn pt_peek_cast(address: u64, desc: &[u32;14], format: u32) -> Option<String> {
+    if address == 0 || format != 67 {return None;}
+    // SAFETY: the descriptor has the same 56-byte layout used by cast_at.
+    let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let (key, copy) = {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let written = *targets.get(&address)? as This;
+        let w = &resource(written).desc;
+        if !crate::formatviews::pair(w.format, format) || !fills(&read)
+            || !one_texture(&read) || !same_shape(w,&read) {return None;}
+        let copy = host_copy_made(written)?;
+        if !copy.casts().contains(&format) {return None;}
+        (crate::pt::short(written as usize),copy)
+    };
+    // SAFETY: the existing host copy owns the retained texture.
+    let d=unsafe { copy.texture.GetDesc() };
+    Some(format!("{:08x}.{}x{}.{}",key,d.Width,d.Height,d.Format.0))
+}
+
 /// Whether `this` is a texture [`texture_at`] made for views placed in
 /// memory (not a title object).
 pub(crate) fn made_for_views(this: This) -> bool {

@@ -23,7 +23,10 @@ struct Slot {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Bound {
+    pub(crate) packet: Option<super::candidate::Om>,
     pub frame: u64,
+    // The same OM binding as slots, used for identity only.
+    pub depth_resource: usize,
     pub slots: SmallVec<[usize; 8]>,
     pub size: [u32; 2],
 }
@@ -37,7 +40,11 @@ struct SizeCache {
 
 impl SizeCache {
     fn record(&mut self, bound: Bound) {
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.size == bound.size) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.size == bound.size && e.depth_resource == bound.depth_resource)
+        {
             *existing = bound;
             return;
         }
@@ -53,8 +60,20 @@ impl SizeCache {
         self.entries.retain(|bound| Some(bound.frame) == keep_frame);
     }
 
-    fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
-        self.entries.iter().find(|b| b.size == render).cloned()
+    fn latest_for(&self, render: [u32; 2], depth_resource: usize) -> Option<Bound> {
+        if depth_resource != 0
+            && let Some(exact) = self
+                .entries
+                .iter()
+                .find(|b| b.size == render && b.depth_resource == depth_resource)
+        {
+            return Some(exact.clone());
+        }
+        self.entries
+            .iter()
+            .filter(|b| b.size == render)
+            .max_by_key(|b| b.frame)
+            .cloned()
     }
 
     fn latest(&self) -> Option<Bound> {
@@ -72,8 +91,8 @@ pub(crate) fn latest() -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest()
 }
 
-pub(crate) fn latest_for(render: [u32; 2]) -> Option<Bound> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)
+pub(crate) fn latest_for(render: [u32; 2], depth_resource: usize) -> Option<Bound> {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render, depth_resource)
 }
 
 pub(crate) fn pass_key(formats: &[u32]) -> String {
@@ -308,8 +327,13 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
                 .collect();
             tracing::info!(pass = %key, ?size, slots = ?slot_desc, "Ray Reconstruction: G-buffer pass matched");
         }
+        let packet=resolved.get(..3).and_then(|r|super::candidate::om(frame,size,depth_resource,
+            [r[0].resource,r[1].resource,r[2].resource]));
+        super::guide_audit::note("om",frame,0,u64::from(packet.is_some()));
         LATEST.lock().unwrap_or_else(|e| e.into_inner()).record(Bound {
+            packet,
             frame,
+            depth_resource,
             slots: resolved.iter().map(|s| s.resource).collect(),
             size,
         });
@@ -408,11 +432,11 @@ mod tests {
         let mut cache = SizeCache::default();
         let main = [1920, 1080];
         let aux = [1280, 720];
-        cache.record(Bound { frame: 12, slots: smallvec::smallvec![1], size: main });
-        cache.record(Bound { frame: 13, slots: smallvec::smallvec![2], size: aux });
+        cache.record(Bound { packet: None, depth_resource: 1, frame: 12, slots: smallvec::smallvec![1], size: main });
+        cache.record(Bound { packet: None, depth_resource: 1, frame: 13, slots: smallvec::smallvec![2], size: aux });
         cache.reset(Some(13));
-        assert!(cache.latest_for(main).is_none());
-        assert_eq!(cache.latest_for(aux).unwrap().frame, 13);
+        assert!(cache.latest_for(main, 0).is_none());
+        assert_eq!(cache.latest_for(aux, 0).unwrap().frame, 13);
         cache.reset(None);
         assert!(cache.latest().is_none());
     }
@@ -420,35 +444,48 @@ mod tests {
     #[test]
     fn auxiliary_pass_does_not_overwrite_main_render_size() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: smallvec::smallvec![1, 2, 3], size: [2560, 1440] });
-        cache.record(Bound { frame: 100, slots: smallvec::smallvec![9, 8, 7], size: [1024, 1024] });
-        let main = cache.latest_for([2560, 1440]).expect("main render size must stay cached");
+        cache.record(Bound { packet: None, depth_resource: 1, frame: 100, slots: smallvec::smallvec![1, 2, 3], size: [2560, 1440] });
+        cache.record(Bound { packet: None, depth_resource: 1, frame: 100, slots: smallvec::smallvec![9, 8, 7], size: [1024, 1024] });
+        let main = cache.latest_for([2560, 1440], 1).expect("main render size must stay cached");
         assert_eq!(main.slots.as_slice(), &[1, 2, 3]);
         assert_eq!(main.frame, 100);
         assert!(!main.slots.spilled());
     }
 
     #[test]
+    fn same_size_mirror_pass_does_not_overwrite_main_depth_resource() {
+        let mut cache = SizeCache::default();
+        cache.record(Bound { packet: None, depth_resource: 0x1000, frame: 2569, slots: smallvec::smallvec![1, 2, 3], size: [1920, 1088] });
+        cache.record(Bound { packet: None, depth_resource: 0x2000, frame: 2569, slots: smallvec::smallvec![9, 8, 7], size: [1920, 1088] });
+        let main = cache.latest_for([1920, 1088], 0x1000).expect("main depth G-buffer must survive mirror pass");
+        assert_eq!(main.depth_resource, 0x1000);
+        assert_eq!(main.slots.as_slice(), &[1, 2, 3]);
+        let mirror = cache.latest_for([1920, 1088], 0x2000).expect("mirror depth G-buffer must also stay cached");
+        assert_eq!(mirror.depth_resource, 0x2000);
+        assert_eq!(mirror.slots.as_slice(), &[9, 8, 7]);
+    }
+
+    #[test]
     fn latest_for_returns_none_when_only_other_size_exists() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: smallvec::smallvec![9, 8, 7], size: [1024, 1024] });
-        assert!(cache.latest_for([2560, 1440]).is_none());
+        cache.record(Bound { packet: None, depth_resource: 1, frame: 100, slots: smallvec::smallvec![9, 8, 7], size: [1024, 1024] });
+        assert!(cache.latest_for([2560, 1440], 1).is_none());
         assert_eq!(cache.latest().map(|b| b.size), Some([1024, 1024]));
     }
 
     #[test]
     fn same_size_new_frame_overwrites_old_frame_and_evicts_oldest_over_cap() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 10, slots: smallvec::smallvec![1], size: [2560, 1440] });
-        cache.record(Bound { frame: 11, slots: smallvec::smallvec![2], size: [2560, 1440] });
-        let updated = cache.latest_for([2560, 1440]).unwrap();
+        cache.record(Bound { packet: None, depth_resource: 1, frame: 10, slots: smallvec::smallvec![1], size: [2560, 1440] });
+        cache.record(Bound { packet: None, depth_resource: 1, frame: 11, slots: smallvec::smallvec![2], size: [2560, 1440] });
+        let updated = cache.latest_for([2560, 1440], 1).unwrap();
         assert_eq!(updated.frame, 11);
         assert_eq!(updated.slots.as_slice(), &[2]);
 
         for i in 1..=MAX_CACHED_SIZES {
-            cache.record(Bound { frame: 20 + i as u64, slots: smallvec::smallvec![i], size: [640 + i as u32, 480] });
+            cache.record(Bound { packet: None, depth_resource: 1, frame: 20 + i as u64, slots: smallvec::smallvec![i], size: [640 + i as u32, 480] });
         }
-        assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
+        assert!(cache.latest_for([2560, 1440], 1).is_none(), "oldest size must be evicted when cap is exceeded");
     }
 
     #[test]

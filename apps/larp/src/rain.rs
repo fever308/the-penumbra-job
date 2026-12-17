@@ -654,6 +654,8 @@ impl Site {
 /// dynamic weather update, while the title owns and keeps the active records live.
 /// `STATE` serializes only Rust-side bookkeeping, not foreign game writers.
 pub(crate) unsafe fn tick() {
+    // SAFETY: called synchronously on the title's weather update thread.
+    unsafe { crate::pt_env_lock::tick() };
     let Some(site) = SITE.get() else { return };
     let enabled = larp_hle::settings::rain_fix().unwrap_or(site.default_on);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());

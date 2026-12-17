@@ -568,6 +568,12 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+// A private dispatch is valid only for the immediately following title command.
+enum PtFollowup {
+    Prepare{near:u64,table:u64,records:u32,epoch:u32,view:(u64,u64)},
+    Replay{bin:u32,epoch:u32,view:(u64,u64),param:u32,cache:u64,provisional:Option<crate::pt_material::conditional::Plan>},
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -650,6 +656,12 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
+    pt_split: Option<PtSplit>,
+    pt_followup: Option<PtFollowup>,
+    pt_sharc_epoch: Option<u32>,
+    pt_hs2_gather: Option<crate::rt::pt_hybrid_shift::GatherPending>,
+    pt_direct_di_slots: Option<(u64, usize, u32)>,
+    pt_packet: Option<crate::rr::candidate::Binding>,
     host_heaps: [usize; 2],
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
@@ -5238,6 +5250,12 @@ impl State {
             host_pipeline,
             host_roots,
             sent: _,
+            pt_split: _,
+            pt_followup: _,
+            pt_sharc_epoch,
+            pt_hs2_gather,
+            pt_direct_di_slots,
+            pt_packet: _,
             host_heaps,
             heap_tables,
             dynamic,
@@ -5316,6 +5334,9 @@ impl State {
         *targets_key = 0;
         *depth_state = 0;
         *targets_noted = None;
+        *pt_sharc_epoch = None;
+        *pt_hs2_gather = None;
+        *pt_direct_di_slots = None;
         *topology = 0;
         *topology_set = false;
         *host_topology = None;
@@ -5972,6 +5993,124 @@ impl State {
         }
     }
 
+    // Only called immediately after the direct native cb6a dispatch.
+    fn pt_predict_capture(&mut self,list:&HostList,frame:u64,mut sample:Option<&mut (u8,u32)>)->Option<()> {
+        use crate::rt::pt_predict as proof;
+        let read=|s:usize,e:u64| {
+            let &Root::Table(t)=self.roots_ref(true).get(s)? else{return None;};
+            crate::descriptor::view(t.checked_add(e.checked_mul(32)?)?)
+        };
+        let range=|s:usize,e:u64|crate::descriptor::host::buffer_range(&read(s,e)?)
+            .filter(|&(a,n)|a!=0 && n>0 && a.checked_add(n).is_some());
+        let gi=range(0,28)?;
+        let header=range(1,4)?;
+        let projection=range(1,3)?;
+        if gi.1<2044 || header.1<12 || projection.1<96 ||
+            !matches!(read(1,16),Some(View::Constant(a,n)) if a!=0 && n>=508 && a.checked_add(u64::from(n)).is_some()) ||
+            !matches!(read(1,15),Some(View::Constant(a,n)) if a!=0 && n>=204 && a.checked_add(u64::from(n)).is_some()) ||
+            !matches!(range(0,48),Some((_,524288))) {return None;}
+        for (s,e) in [(0,86),(0,94),(1,6)] {
+            let View::Shader(r,_)=read(s,e)? else{return None;};
+            let pin=crate::resource::held_texture(r)?;
+            let copy=crate::resource::host_copy_made(pin.get())?;
+            // SAFETY: strong host copy protects the live texture.
+            let dim=unsafe{copy.texture.GetDesc()};
+            if dim.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || dim.Width==0 || dim.Height==0 ||
+                dim.Width>16384 || dim.Height>16384 || dim.SampleDesc.Count!=1 {return None;}
+        }
+        let source=crate::pt::short((gi,header));
+        if let Some(v)=sample.as_deref_mut(){*v=(1,source);}
+        if self.heaps[0]==0 || source==0{return None;}
+        if let Some(v)=sample.as_deref_mut(){v.0=2;}
+        let admission=if proof::ordered_inputs(){Some(proof::reserve_input(frame,gi,header)?)}
+        else {if !proof::claim(frame){return None;} None};
+        if let Some(v)=sample.as_deref_mut(){v.0=3;}
+        let heap=crate::descriptor::heap(self.heaps[0] as This);
+        let host=heap.host()?;
+        let heap_key=std::ptr::from_ref(heap) as usize;
+        let staged=crate::descriptor::stage::region_in(&host.heap);
+        self.prepare_cbv_cache(list.refresh_key(),list.indirect_epoch(),crate::descriptor::stage::seq());
+        let mut steady=true;
+        let camera=self.promoted_srv_gpu(list,true,1,3,96,&mut steady).ok()?;
+        let main=self.promoted_cbv_gpu_tracked(list,true,1,16,&mut steady).ok()?;
+        let view=self.promoted_cbv_gpu_tracked(list,true,1,15,&mut steady).ok()?;
+        let mut tables=[0u64;4];
+        for (i,(s,e,shape)) in [(0u8,86u32,2u8),(0,94,2),(1,6,2),(0,48,10)].into_iter().enumerate() {
+            let (slot,bias)=self.promoted_table_view_slot(list,host,heap,heap_key,staged,true,s,e,shape,ResourceType::Srv,false,None,&mut steady)?;
+            if bias!=0 || host.slot_shape(slot)!=shape ||
+                slot==self.null_view_of_shape(heap_key,host,shape,ResourceType::Srv)? {return None;}
+            tables[i]=host.gpu_handle(slot).ptr;
+        }
+        if let Some(v)=sample.as_deref_mut(){v.0=4;}
+        proof::capture(list,frame,source,camera,main,view,tables)?;
+        if let Some(id)=admission {proof::confirm_input(frame,id);}
+        if let Some(v)=sample{v.0=5;}
+        self.host_compute_lost();
+        Some(())
+    }
+
+    fn pt_followup(&mut self, list:&HostList,p:&HostPipeline) {
+        let Some(work)=self.pt_followup.take() else{return;};
+        use PtFollowup::*;
+        match work{
+            Prepare{near,table,records,epoch,view}=>{
+                let ok=crate::rt::pt_near::prepare(list,near,table,records,0,epoch);
+                // The helper has a private root signature and PSO.
+                self.host_compute_lost();
+                if ok {crate::pt_material::near_ready(epoch,view);}
+                {
+                    use crate::pt_material::publication::{note,Event};
+                    note(epoch,if ok{Event::Prepared}else{Event::NotPrepared},None);
+                }
+                if crate::pt::trace() && (epoch<3 || epoch%240==0) {
+                    tracing::info!(ok,epoch,records,table=crate::pt::short(view),"PT_NEAR prepare");
+                }
+            }
+            Replay{bin,epoch,view,param,cache,provisional}=>{
+                let Some(stage)=p.stages.first() else{return;};
+                let Some(extra)=stage.pt_near.as_ref() else{return;};
+                // Only the private PSO, ticket and UAV may change.
+                let Some(addr)=cache.checked_add(crate::rt::PT_NEAR_BASE) else{return;};
+                let ok=match provisional {
+                    Some(plan)=>plan.claim(epoch,view,bin),
+                    None=>crate::pt_material::near_claim(epoch,view,bin),
+                };
+                if !ok{return;}
+                list.keep(extra);
+                // SAFETY: both PSOs use this exact live root. The tail, dispatch
+                // signature, arguments and buffers stay alive past completion.
+                unsafe {
+                    list.list.SetPipelineState(extra);
+                    list.list.SetComputeRootUnorderedAccessView(param,addr);
+                    if let Some(plan)=provisional {
+                        // Only this private dispatch sees the provisional ticket.
+                        list.list.SetComputeRoot32BitConstant(plan.param,epoch,0);
+                    }
+                }
+                if crate::cardzones::times() {crate::cardzones::own(list,"PT: Indirect material");}
+                // Both queues share this one admission and private b247 epoch.
+                // Restore the original material UAV and PSO exactly once below.
+                let ok=crate::rt::pt_near::replay(list,bin,cache,param);
+                if provisional.is_some() {crate::pt_material::conditional::recorded(epoch,bin,ok);}
+                {
+                    use crate::pt_material::publication::{note,Event};
+                    note(epoch,if ok{Event::Recorded}else{Event::NotRecorded},Some(bin));
+                }
+                if crate::cardzones::times() {crate::cardzones::own(list,"PT: After material");}
+                unsafe {
+                    if let Some(plan)=provisional {
+                        list.list.SetComputeRoot32BitConstant(plan.param,0,0);
+                    }
+                    list.list.SetComputeRootUnorderedAccessView(param,cache);
+                    list.list.SetPipelineState(&p.pso);
+                }
+                if crate::pt::trace() && epoch%240==0 {
+                    tracing::info!(epoch,bin,ok,id=%stage.shader.hash,"PT_NEAR replay");
+                }
+            }
+        }
+    }
+
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
@@ -6251,6 +6390,30 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
+        if crate::rt::pt_direct_di::enabled()
+            && let Some(ps) = p.stages.iter().find(|s| s.pt_direct_di.is_some())
+        {
+            let frame = crate::queue::presented().saturating_add(1);
+            // Primary-pixel interior mask textures from TL_PS (1cd9bc63 / 01999631 / 48e7 / e3bc):
+            //   0/54  (guest t120, flagsTex): .y bit 3 = interior flag
+            //   0/160 (guest t49, regionFadeTex): .x = interior fade mask (0 exterior .. 1 interior)
+            let flags_tex = self.resolve_table_view(false, 0, 54 * 8);
+            let region_fade_tex = self.resolve_table_view(false, 0, 160 * 8);
+            let title_heap = (self.heaps[0] != 0)
+                .then(|| crate::descriptor::heap(self.heaps[0] as This))
+                .and_then(|heap| heap.pt_projection_owner().map(|owner| (heap, owner)));
+            if crate::rt::pt_direct_di::dispatch_before_tlps(
+                list,
+                frame,
+                &ps.shader.hash,
+                flags_tex,
+                region_fade_tex,
+                title_heap,
+            ) {
+                self.after_foreign(list);
+                self.host_compute_lost();
+            }
+        }
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
@@ -6430,6 +6593,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if compute {self.pt_followup=None; self.pt_sharc_epoch=None; self.pt_hs2_gather=None; self.pt_packet=None;}
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -6551,7 +6715,8 @@ impl State {
             any_promoted_views |= !s.promoted_table_srvs.is_empty()
                 || s.promoted_bundle.is_some()
                 || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some();
+                || s.promoted_uav_bundle.is_some()
+                || s.pt_direct_di.is_some();
             any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
         }
         let list_ctx = if any_lists || any_promoted_views {
@@ -6892,6 +7057,11 @@ impl State {
                 // SAFETY: an open list; `count` slots inside the bound sampler heap.
                 unsafe { self.sent.set(list, compute, param, Arg::Table, handle) };
             }
+            // Resolve the SUN scene exactly once for both the validity word and the descriptor.
+            let pt_sun_scene=if compute && stage.shader.hash.as_str()==crate::pt::SUN
+                && stage.plan.structure_user[0]==Some((crate::pt::HOST_SCENE,0)) && crate::pt::sun(){
+                crate::rt::pt_scene(list,crate::pt::scene())
+            }else{None};
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
                 let mut stack_values = [0u32; 64];
@@ -6909,7 +7079,25 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) {
-                        values[u.index as usize] = promoted_srv_shifts;
+                        values[u.index as usize] = if compute && stage.shader.hash.as_str() == crate::pt::RESOLVE
+                            && u.index == 7 && crate::pt::diffuse() && stage.translated().replaced
+                        {
+                            let native = !stage.fallback && !stage.lean;
+                            let scene = crate::pt::scene().is_some();
+                            let shift = crate::pt::history_shift(crate::pt::RESOLVE, promoted_srv_shifts, native, scene);
+                            if crate::pt::trace() {
+                                let tick=crate::queue::presented().saturating_add(1);
+                                if tick % 300 <= 1 {
+                                    tracing::info!(tick, native, scene, slot=u.index,
+                                        changed=shift != promoted_srv_shifts,
+                                        armed=shift&0x0100_0000 != 0,
+                                        "PT_HISTORY root proof");
+                                }
+                            }
+                            shift
+                        } else {
+                            promoted_srv_shifts
+                        };
                         continue;
                     }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
@@ -6941,14 +7129,31 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, values) };
+                if let Some((gpu,_))=pt_sun_scene && dwords>8{
+                    values[8]=u32::from(crate::rt::pt_nonempty(gpu));
+                }
+                if stage.pt_upload {
+                    // One immutable upload per dispatch. Split dispatches need independent
+                    // slices because each GPU command reads its words at execution time.
+                    debug_assert!(compute && dwords<=64);
+                    let mut words=[0u32;64];
+                    words[..dwords].copy_from_slice(values);
+                    let Some(addr)=pt_upload_words(list,&words) else { return false; };
+                    if p.group_base.is_some() { self.pt_split=Some(PtSplit{addr,words}); }
+                    // SAFETY: this parameter is a CBV only on this exact signature.
+                    unsafe { self.sent.set(list,true,param,Arg::Cbv,addr) };
+                } else {
+                    // SAFETY: an open list, with a value for every root constant.
+                    unsafe { self.sent.constants(list, compute, param, values) };
+                }
                 if let Some(v) = heap_values {
                     self.scratch.values = v;
                 }
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
+            let mut pt_bound=[None;3];
+            let mut pt_warm=false;
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
@@ -6965,11 +7170,33 @@ impl State {
                         // Ours: the host top level of the structure view the shader's
                         // query traces (`crate::rt`).
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
-                        let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
-                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                            return false;
+                        let source = plan.structure_user[k as usize];
+                        let lab = source == Some((crate::pt::HOST_SCENE, 0));
+                        let title = if lab {
+                            let gather = k == 0 && matches!(stage.pt_material,Some((crate::pt_material::Role::Gather,_,_)));
+                            if gather && crate::rr::guard::warm_scene(crate::rr::guard_enabled(),gather,
+                                crate::pt::diffuse(),crate::rr::ready(),crate::rr::active_for_lighting()) {
+                                pt_warm = true;
+                                crate::pt::warm_carrier()
+                            } else {
+                                crate::pt::scene()
+                            }
+                        } else {
+                            source.and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword))
                         };
+                        let bound = if lab && stage.shader.hash.as_str()==crate::pt::SUN {
+                            pt_sun_scene
+                        } else if lab {
+                            crate::rt::pt_scene(list, title)
+                        } else {
+                            crate::rt::structure(list, title, &stage.shader.hash, k)
+                        };
+                        let Some((gpu, array)) = bound else {return false;};
+                        if stage.pt_material.is_some() && k<3 && let Some(t)=title {
+                            pt_bound[k as usize]=Some((t,gpu));
+                        }
+                        if !lab { crate::pt::carrier(&stage.shader.hash,k,title); }
+
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
                         // SAFETY: an open list; the structure lives while the list holds it.
@@ -7085,6 +7312,263 @@ impl State {
                     crate::descriptor::stage::moved(),
                 );
             }
+            if let Some((flag,true))=stage.pt_solar {
+                let Some((words,as_gpu,ring))=crate::rt::pt_solar_far::bind(list) else {return false;};
+                // SAFETY: exact, private signature, all roots rebound on every invocation.
+                unsafe {
+                    self.sent.constants(list,true,flag,&words);
+                    for (i,gpu) in as_gpu.into_iter().enumerate(){
+                        self.sent.set(list,true,flag+1+i as u32,Arg::Srv,gpu);
+                    }
+                    self.sent.set(list,true,flag+4,Arg::Uav,ring);
+                }
+            } else if let Some((flag,false))=stage.pt_solar {
+                // Exact private compute variants only. Never carry the previous
+                // draw's resource forward. Bind the current generation if live.
+                let address=crate::rt::pt_scene(list,crate::pt::scene()).map_or(0,|v|v.0);
+                let enabled=u32::from(crate::rt::pt_nonempty(address));
+                // SAFETY: b247 and t248 follow the same optional signature.
+                // DXR Additional SRV type explicitly defines GPUVA 0 as the
+                // null AS. The shader also skips the ray unless enabled is 1.
+                unsafe {
+                    self.sent.constants(list,true,flag,&[enabled]);
+                    self.sent.set(list,true,flag+1,Arg::Srv,address);
+                }
+            }
+            if let Some(param)=stage.rr_auto {
+                let words=if stage.shader.hash==crate::rr::auto::MIX && self.pt_trace_size(stage).is_some() {
+                    self.probe_view_words(true,1,168,0,51)
+                } else { Vec::new() };
+                let (stamp,gpu)=crate::rr::auto::writer(list,&stage.shader.hash,
+                    |s,e,w|self.rr_auto_image(s,e,w),&words);
+                // SAFETY: the stage owns the extra 32-bit constant and root UAV.
+                unsafe {
+                    self.sent.constants(list,true,param,&[stamp]);
+                    self.sent.set(list,true,param+1,Arg::Uav,gpu);
+                }
+            }
+            if let Some((role, param, material_uav))=stage.pt_material {
+                use crate::pt_material::Role;
+                debug_assert!(compute);
+                let packet_serial=if matches!(role,Role::Witness|Role::Gather) {
+                    crate::rr::candidate::serial()
+                } else {0};
+                let packet_frame=if packet_serial!=0 {crate::queue::presented()+1} else {0};
+                let early=if packet_serial!=0 {
+                    crate::rr::candidate::early::sample(packet_serial,packet_frame,&stage.shader.hash)
+                        .map(|mut sample| {
+                            sample.ray_basis=self.pt_early_basis(if role==Role::Witness {5} else {3});
+                            sample
+                        })
+                } else {None};
+                let near=match role {
+                    Role::Witness=>pt_bound[1],
+                    Role::Gather=>pt_bound[0],
+                    Role::Producer{..}=>None,
+                };
+                let scene=near.and_then(|(t,gpu)|crate::rt::pt_material_scene_key(t,gpu));
+                let lookup=|slot:u8,entry:u8|{
+                    let &Root::Table(table)=self.roots_ref(true).get(usize::from(slot))? else {return None};
+                    let view=crate::descriptor::view(table.checked_add(32*u64::from(entry))?)?;
+                    crate::descriptor::host::buffer_range(&view).filter(|&(base,len)| base!=0 && len>0 && base.checked_add(len).is_some())
+                };
+                let audit_inputs=packet_serial!=0 && crate::rr::guide_audit::enabled();
+                let mut input_bits=0u64;
+                let mut planned=None;
+                let plan=if matches!(role,Role::Producer{..}) && stage.pt_near.is_some() &&
+                    crate::pt_material::conditional::armed() && crate::rr::active_for_lighting() &&
+                    let Some(Root::Constants(c))=self.roots_ref(true).get(2) &&
+                    let [bin,mode,..]=c.as_slice() && *bin<1023 && *mode<=3 {
+                    Some((*bin,param,&mut planned))
+                }else{None};
+                let stamp=crate::pt_material::token(&stage.shader.hash,role,lookup,scene,
+                    audit_inputs.then_some(&mut input_bits),plan);
+                if audit_inputs {input_bits|=u64::from(stamp!=0)<<14;}
+                // The camera is a CBV in table 1. W's unused b0 must be
+                // populated even though ordinary titles only reference b3.
+                let stamp=if role==Role::Witness && crate::pt_material::near() {
+                    let cb=self.roots_ref(true).get(1).and_then(|root|match root{
+                        Root::Table(t)=>t.checked_add(13*32).and_then(crate::descriptor::view),
+                        _=>None
+                    });
+                    let valid=matches!(cb,Some(View::Constant(a,n)) if a!=0 && n>=204 && a.checked_add(n as u64).is_some());
+                    if crate::pt::trace() && stamp%240==1 {
+                        tracing::info!(stamp,valid,"PT_NEAR witness camera");
+                    }
+                    if valid {stamp}else{0}
+                } else {stamp};
+                let witness_tag=if role==Role::Witness && stamp!=0 && crate::pt_material::expanded()
+                    && let [Some(far),Some(near),Some(volume)]=pt_bound {
+                    crate::pt_material::note_witness(stamp,crate::pt_material::EscapeSet{near,far,volume})
+                }else {0};
+                let (gpu,packet_token,material_ready)=match crate::rt::pt_material_barrier(list) {
+                    Some(va)=>(va,stamp,true),
+                    // A zero token makes every cache access a no-op. Still bind a
+                    // valid UAV on devices where the optional cache wasn't made.
+                    None=>{let Some(va)=crate::rt::counters() else{return false;}; (va,0,false)}
+                };
+                // A warm binding can attest the current W+A+B packet. Only
+                // an established RR path may publish lighting cache writes.
+                let token=crate::rr::guard::visible_token(pt_warm,packet_token);
+                let token=if role==Role::Gather && !crate::rt::pt_sharc::gather_enabled() {
+                    0
+                } else {
+                    token
+                };
+                if role == Role::Gather && token != 0 && crate::rr::rays::audit() {
+                    crate::rr::rays::track(token, &stage.shader.hash, self.pt_native_rays(stage));
+                }
+                let tickets=if token!=0 && crate::pt_material::near() && role!=Role::Gather {lookup(0,if role==Role::Witness{19}else{36})}else{None};
+                // SAFETY: signature contains one or four matching b247 DWORDs
+                // and a volatile u247; both resources outlive this command list.
+                unsafe {
+                    if role==Role::Gather && crate::pt_material::replay() {
+                        let entries=if token==0 {0} else {crate::rt::PT_REPLAY_CAP};
+                        if crate::pt_material::environment(){
+                            let enough=|k,n|lookup(0,k).is_some_and(|(_,l)|l>=n);
+                            let bounds=enough(28,2008) && enough(31,12) && enough(36,244) && enough(23,12);
+                            let mut bits=0u32;
+                            let mut tag=0u32;
+                            let expanded=crate::pt_material::expanded();
+                            if expanded {
+                                let record=near.and_then(|v|crate::pt_material::escape(token,v));
+                                tag=record.map_or(0,|(_,id)|id);
+                                for k in 0..2u32 {
+                                    let witness=record.map(|(e,_)|if k==0 {e.far} else {e.volume});
+                                    let Some((address,_))=crate::rt::pt_scene(list,witness.map(|v|v.0)) else {return false;};
+                                    if witness.is_some_and(|(_,expected)|address==expected)
+                                        && crate::rt::pt_nonempty(address){bits |= 16<<k;}
+                                    self.sent.set(list,true,material_uav+1+k,Arg::Srv,address);
+                                }
+                            }
+                            if material_ready && token != 0 {
+                                bits = crate::rt::pt_sharc::apply_gather_arm_bits(
+                                    bits,
+                                    crate::rt::pt_sharc::armed(),
+                                    crate::rt::pt_sharc::emissive_nee_armed(),
+                                    crate::rt::pt_sharc::no_probe_fallback(),
+                                );
+                                if crate::rt::pt_hybrid_shift::armed() {
+                                    bits |= crate::rt::pt_hybrid_shift::HS_ARM_BIT;
+                                }
+                            }
+                            let Some((sun,flags))=self.pt_directional_view(list,bounds,token,bits,entries,expanded,tag,near,stage.pt_projection_samplers) else{return false;};
+                            if (flags & crate::rt::pt_sharc::SHARC_ARM_BIT) != 0 {
+                                self.pt_sharc_epoch = Some(token);
+                            }
+                            if (flags & crate::rt::pt_hybrid_shift::HS_ARM_BIT) != 0 {
+                                self.pt_hs2_gather = Some(crate::rt::pt_hybrid_shift::GatherPending {
+                                    epoch: token,
+                                    frame_index: crate::frame::current() as u32,
+                                    near_title: near.map(|(title, _)| title),
+                                    near_gpu: near.map_or(0, |(_, gpu)| gpu),
+                                    pl_records: self.resolve_hs2_light_buffer(34, 512),
+                                    pl_palette: self.resolve_hs2_light_buffer(37, 16),
+                                });
+                            }
+                            if expanded {
+                                self.sent.set(list,true,param,Arg::Cbv,sun);
+                            } else {
+                                self.sent.set(list,true,material_uav+1,Arg::Srv,sun);
+                                self.sent.constants(list,true,param,&[token,flags,entries,1]);
+                            }
+                        } else {
+                            self.sent.constants(list,true,param,&[token,0,entries,1]);
+                        }
+                    } else if role==Role::Witness && crate::pt_material::witnessed(){
+                        // Private witness b247. Guest b0 metadata and group data
+                        // are never available to carry the predictor's source tag.
+                        let source=if token!=0 && crate::rt::pt_predict::enabled() {
+                            lookup(0,28).zip(lookup(1,7)).map_or(0,crate::pt::short)
+                        } else {0};
+                        self.sent.constants(list,true,param,&[token,witness_tag,source]);
+                        if token!=0 && crate::pt_material::publication::enabled() {
+                            tracing::info!(epoch=token,frame=packet_frame,source,"PT_WRITER_W");
+                        }
+                    } else {
+                        self.sent.constants(list,true,param,&[token]);
+                    }
+                    self.sent.set(list,true,material_uav,Arg::Uav,gpu);
+                }
+                if role==Role::Witness {
+                    crate::rt::pt_solar_far::note(packet_serial,packet_frame,token,witness_tag,pt_bound);
+                }
+                if packet_serial!=0 {
+                    self.pt_packet=crate::rr::candidate::binding(packet_serial,packet_frame,packet_token,near,scene,witness_tag);
+                    crate::rr::candidate::early::bind(self.pt_packet,early);
+                    if audit_inputs {
+                        let tag=match stage.shader.hash.as_str() {
+                            "f22a76fcb967ee59"=>"bind_w",
+                            "2dc364df5d3278b8"=>"bind_a",
+                            "940c2635dc1312f4"=>"bind_b",
+                            _=>"bind_other",
+                        };
+                        input_bits|=(u64::from(stamp!=0)<<15) | (u64::from(witness_tag!=0)<<16)
+                            | (u64::from(packet_token!=0)<<17) | (u64::from(self.pt_packet.is_some())<<18)
+                            | (u64::from(pt_warm)<<19) | (u64::from(near.is_some())<<20)
+                            | (u64::from(pt_bound.iter().all(Option::is_some))<<21)
+                            | (u64::from(near.is_some_and(|(_,gpu)|crate::rt::pt_nonempty(gpu)))<<22);
+                        crate::rr::guide_audit::note(tag,packet_frame,packet_serial,input_bits);
+                    }
+                }
+                if token!=0 && crate::pt_material::near() && role!=Role::Gather {
+                    use PtFollowup::*;
+                    let records=tickets;
+                    if let Some(view @ (addr,len))=records.filter(|&(a,n)|a%16==0 && n>=116) {
+                        match role {
+                            Role::Witness if witness_tag!=0 => {
+                                let count=(len/116).min(16384) as u32;
+                                if let Some((_,tlas))=near
+                                    && !self.in_upload_block(addr)
+                                    && let Ok(Some(rec))=self.memo.find_ref(addr,u64::from(count)*116,Asker::RootSrv)
+                                    && rec.left(addr)>=u64::from(count)*116
+                                    && let Ok(Some(table))=self.root_srv(list,addr,u64::from(count)*116,false)
+                                {
+                                    self.pt_followup=Some(Prepare{near:tlas,table,records:count,epoch:token,view});
+                                }
+                            }
+                            Role::Producer{..} if stage.pt_near.is_some() => {
+                                if let Some(Root::Constants(c))=self.roots_ref(true).get(2)
+                                    && let [bin,mode,..]=c.as_slice() && *bin<1023 && *mode<=3 {
+                                    self.pt_followup=Some(Replay{bin:*bin,epoch:token,view,param:material_uav,cache:gpu,provisional:None});
+                                }
+                            }
+                            _=>{}
+                        }
+                    }
+                }
+                if role==Role::Gather {crate::pt_material::conditional::bound(token,&stage.shader.hash);}
+                if material_ready && !pt_warm && stamp==0 && token==0 && self.pt_followup.is_none() &&
+                    let Some(plan)=planned {
+                    self.pt_followup=Some(PtFollowup::Replay{bin:plan.bin,epoch:plan.epoch,view:plan.table,
+                        param:material_uav,cache:gpu,provisional:Some(plan)});
+                }
+                if matches!(role,Role::Producer{..}) && stamp!=0 &&
+                    crate::pt_material::publication::enabled() {
+                    use crate::pt_material::publication::{note,Event};
+                    let event=if token==0 {Event::Suppressed}
+                        else if matches!(&self.pt_followup,Some(PtFollowup::Replay{epoch,..}) if *epoch==stamp) {Event::Binned}
+                        else {Event::NoBin};
+                    note(stamp,event,None);
+                }
+            }
+            if let Some(param) = stage.pt_local_meter {
+                let Some(gpu) = crate::rt::pt_local_meter::bind(list) else {
+                    return false;
+                };
+                // SAFETY: private 1 MiB raw UAV at u244 space1 added to this graphics PSO's root signature.
+                unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+            }
+            if let Some(param) = stage.pt_direct_di {
+                let Some(gpu_handle) = self.pt_direct_di_bind_table(
+                    list,
+                    list_ctx.as_ref().map(|c| (c.2, c.1)),
+                ) else {
+                    return false;
+                };
+                // SAFETY: 2-entry SRV descriptor table at t244..t245 space1 inside the bound view heap.
+                unsafe { self.sent.set(list, compute, param, Arg::Table, gpu_handle) };
+            }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -7104,7 +7588,7 @@ impl State {
                 }
                 if slot == larp_shader::emit::sites::SLOT_RT_COUNTS {
                     // Ours: comparison mode's counters (`crate::rt`).
-                    let Some(gpu) = crate::rt::counters() else { return false };
+                    let Some(gpu) = crate::rt::counters().or_else(|| crate::rt::pt_class_early(&stage.shader.hash)) else { return false };
                     // SAFETY: an open list; the buffer lives as long as the process.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
                     continue;
@@ -7136,6 +7620,10 @@ impl State {
         }
         self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
         self.sent.finish(list, compute);
+        if !compute && crate::pt::trace() {
+            let frame=crate::queue::presented()+1;
+            if frame%300<=1 { self.pt_direct(p,frame); }
+        }
         // Every stage binds snapshots from before this draw's writes. Only
         // advance after the last CBV/SRV lookup, so none survive into the
         // next draw. Dispatch advances its epoch when recorded.
@@ -7803,13 +8291,16 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.pt_sharc_before_compute(list, p);
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.pt_observe(p, Some([x,y,z]));
+        let mut ow=None;
+        self.observe_rr_dispatch(p, false,&mut ow);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -7843,17 +8334,53 @@ impl State {
                 // and dword are the pipeline's.
                 unsafe {
                     let mut base = 0;
+                    let uploaded=p.stages.first().is_some_and(|s|s.pt_upload);
                     while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        if uploaded {
+                            if !pt_set_slice(list,self.pt_split.as_ref(),param,dword,base) {
+                                self.sent.forget(true,param);
+                                return;
+                            }
+                        } else {
+                            list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        }
                         list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    if uploaded {
+                        let _=pt_set_slice(list,self.pt_split.as_ref(),param,dword,0);
+                    } else {
+                        list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    }
                 }
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
+        }
+        if let Some(s)=ow {crate::rr::candidate::prefix::ownership::recorded(s,list.id(),if x>0&&y>0&&z>0{crate::rr::candidate::prefix::ownership::DIRECT}else{0});}
+        if self.pt_followup.is_some(){self.pt_followup(list,p);}
+        self.pt_sharc_after_compute(list, p);
+        if x>0 && y==1 && z==1 && p.stages.len()==1
+            && p.stages[0].shader.hash.as_str()=="cb6adcc6da2613ff"
+            && !p.stages[0].fallback && !p.stages[0].lean
+            && !p.stages[0].translated().replaced && crate::rt::pt_predict::enabled()
+        {
+            let frame=crate::queue::presented().saturating_add(1);
+            // A missing request can come from the host frame policy, input promotion
+            // or the GPU epoch. Count the alternatives, including repeated source keys.
+            // The flight recorder runs only in an isolated lab configuration.
+            let audit=crate::rr::guide_audit::enabled();
+            let (serial,origin)=if audit{(crate::rr::candidate::serial(),crate::frame::current())}else{(0,0)};
+            let mut attempt=(0u8,0u32);
+            let captured=self.pt_predict_capture(list,frame,audit.then_some(&mut attempt)).is_some();
+            if audit && frame<20000 {
+                let (phase,source)=attempt;
+                let after=crate::rr::candidate::serial();
+                crate::rr::guide_audit::note("record",frame,serial,(u64::from(phase)<<32)|u64::from(source));
+                tracing::info!(frame,origin,serial,after,phase,source,captured,"PT_CAPTURE_ATTEMPT");
+            }
+            if crate::pt::trace() && frame%240<2 { tracing::info!(frame,captured,"PT_PREDICT_DISPATCH"); }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -8733,14 +9260,412 @@ impl State {
                 _ => return Vec::new(),
             },
         };
+        let Some(at) = addr.checked_add(byte_offset) else {
+            return Vec::new();
+        };
         let mut bytes = vec![0u8; count * 4];
-        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
+        if at == 0
+            || crate::regions::touches_taken(at as usize, bytes.len())
+            || crate::regions::touches_owned(at as usize, bytes.len())
+            || !crate::host::read_into(at as *const u8, &mut bytes)
+        {
             return Vec::new();
         }
         bytes
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
+    }
+
+    fn pt_sharc_before_compute(&mut self, list: &HostList, p: &HostPipeline) {
+        if p.stages.len() != 1 {
+            return;
+        }
+        let hash = p.stages[0].shader.hash.as_str();
+        if hash == crate::pt::RESOLVE {
+            if crate::rt::pt_sharc::dispatch_pending(list)
+                || crate::rt::pt_sharc::dispatch_v2_fallback(list)
+            {
+                self.host_compute_lost();
+            }
+            if crate::rt::pt_hybrid_shift::armed()
+                && let (
+                    Some(depth),
+                    Some(gbuf_norm),
+                    Some(gbuf_mat),
+                    Some(mv),
+                    Some(prev_depth),
+                    Some(prev_norm),
+                    Some(prev_meta),
+                ) = (
+                    self.resolve_table_view(true, 0, 86 * 8),
+                    self.resolve_table_view(true, 1, 2 * 8),
+                    self.resolve_table_view(true, 0, 58 * 8),
+                    self.resolve_table_view(true, 0, 65 * 8),
+                    self.resolve_table_view(true, 1, 1 * 8),
+                    self.resolve_table_view(true, 1, 14 * 8),
+                    self.resolve_table_view(true, 1, 4 * 8),
+                )
+            {
+                let enable_reproj = self
+                    .probe_view_words(true, 1, 28 * 8, 32, 1)
+                    .first()
+                    .copied()
+                    .unwrap_or(1);
+                let mode = self
+                    .probe_view_words(true, 1, 28 * 8, 504, 1)
+                    .first()
+                    .copied()
+                    .unwrap_or(0);
+                let mv_words = self.probe_view_words(true, 1, 0, 76, 2);
+                let mv_scale = if mv_words.len() == 2 {
+                    [f32::from_bits(mv_words[0]), f32::from_bits(mv_words[1])]
+                } else {
+                    [1.0, 1.0]
+                };
+                let vp_words = self.probe_view_words(true, 1, 27 * 8, 416, 16);
+                let prev_vp = if vp_words.len() == 16 {
+                    std::array::from_fn(|r| {
+                        std::array::from_fn(|c| f32::from_bits(vp_words[r * 4 + c]))
+                    })
+                } else {
+                    [[0.0; 4]; 4]
+                };
+                let pre_h_diff = crate::rt::pt_hybrid_shift::apply_enabled()
+                    .then(|| self.resolve_table_resource(true, 1, 15 * 8))
+                    .flatten();
+                let inputs = crate::rt::pt_hybrid_shift::TemporalShiftInputs {
+                    views: [depth, gbuf_norm, gbuf_mat, mv, prev_depth, prev_norm, prev_meta],
+                    pre_h_diff,
+                    enable_reproj,
+                    mode,
+                    mv_scale,
+                    prev_vp,
+                };
+                if crate::rt::pt_hybrid_shift::record_temporal_shift(list, &inputs) {
+                    self.after_foreign(list);
+                    self.host_compute_lost();
+                }
+            }
+            if crate::rt::pt_ref::enabled()
+                && let Some(pre_h_diff) = self.resolve_table_resource(true, 1, 15 * 8)
+                && crate::rt::pt_ref::dispatch_before_h(list, pre_h_diff)
+            {
+                self.after_foreign(list);
+            }
+            if crate::pt_material::sharc_v2_profile()
+                && let (Some(depth), Some(diff_norm)) = (
+                    self.resolve_table_resource(true, 0, 58 * 8),
+                    self.resolve_table_resource(true, 1, 2 * 8),
+                )
+            {
+                crate::rt::pt_sharc::note_gbuffer_textures(depth, diff_norm);
+            }
+        } else if crate::pt::PRODUCERS.contains(&hash) {
+            if crate::rt::pt_sharc::dispatch_v2_fallback(list) {
+                self.host_compute_lost();
+            }
+            crate::rt::pt_hybrid_shift::maybe_clear_pending(list);
+            if let Some(gb0_view) = self.resolve_table_view(true, 0, 70 * 8) {
+                crate::rt::pt_hybrid_shift::note_albedo_view(gb0_view);
+            }
+            if let (Some(gb0), Some(gb_ext)) = (
+                self.resolve_table_resource(true, 0, 70 * 8),
+                self.resolve_table_resource(true, 0, 113 * 8),
+            ) {
+                crate::rt::pt_sharc::note_gbuffer_mat_textures(gb0, gb_ext);
+                crate::rt::pt_sharc::maybe_dump_gbuf_once(list, gb0, gb_ext);
+            }
+        } else if hash == "f0c91b4d2578f5bf" {
+            if crate::pt_material::sharc_v2_profile()
+                && let (Some(depth), Some(diff_norm)) = (
+                    self.resolve_table_resource(true, 0, 110 * 8),
+                    self.resolve_table_resource(true, 1, 5 * 8),
+                )
+            {
+                crate::rt::pt_sharc::note_gbuffer_textures(depth, diff_norm);
+            }
+            if let Some(gb0_view) = self.resolve_table_view(true, 0, 73 * 8) {
+                crate::rt::pt_hybrid_shift::note_albedo_view(gb0_view);
+            }
+            if let (Some(gb0), Some(gb_ext)) = (
+                self.resolve_table_resource(true, 0, 73 * 8),
+                self.resolve_table_resource(true, 0, 158 * 8),
+            ) {
+                crate::rt::pt_sharc::note_gbuffer_mat_textures(gb0, gb_ext);
+                crate::rt::pt_sharc::maybe_dump_gbuf_once(list, gb0, gb_ext);
+            }
+        }
+        if crate::rt::pt_direct_di::enabled() {
+            self.pt_direct_di_observe_compute(hash);
+        }
+    }
+
+    fn pt_sharc_after_compute(&mut self, list: &HostList, p: &HostPipeline) {
+        if let Some(epoch) = self.pt_sharc_epoch.take() {
+            crate::rt::pt_sharc::note_gather(epoch);
+        }
+        if let Some(gather) = self.pt_hs2_gather.take()
+            && crate::rt::pt_hybrid_shift::record_snapshot_and_match(list, &gather)
+        {
+            self.host_compute_lost();
+        }
+        if p.stages.len() == 1
+            && p.stages[0].shader.hash.as_str() == "e6d8226a6870f577"
+            && crate::pt_material::sharc_v2_profile()
+        {
+            let hdr = self.resolve_table_resource(true, 1, 1 * 8).unwrap_or(0);
+            let exp = self.resolve_table_resource(true, 0, 98 * 8).unwrap_or(0);
+            if crate::rt::pt_sharc::dispatch_v2_after_screen_radiance(list, hdr, exp) {
+                self.after_foreign(list);
+            }
+        }
+    }
+
+    fn pt_direct_di_bind_table(
+        &mut self,
+        list: &HostList,
+        heap_ctx: Option<(usize, &crate::descriptor::host::HostHeap)>,
+    ) -> Option<u64> {
+        let (heap_key, host) = heap_ctx?;
+        let list_id = list.id();
+        if let Some((cached_list, cached_heap, first)) = self.pt_direct_di_slots
+            && cached_list == list_id
+            && cached_heap == heap_key
+        {
+            crate::rt::pt_direct_di::keep_outputs(list);
+            return Some(host.gpu_handle(first).ptr);
+        }
+        let first = self.bundle_run(heap_key, host, crate::rt::pt_direct_di::TL_PS_SRV_COUNT)?;
+        crate::rt::pt_direct_di::write_output_srvs(list, host, first)?;
+        self.pt_direct_di_slots = Some((list_id, heap_key, first));
+        Some(host.gpu_handle(first).ptr)
+    }
+
+    fn pt_direct_di_read_t128(&self) -> Option<[u8; 84]> {
+        let &Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
+        let handle = table.checked_add(3 * 32)?;
+        let decoded = crate::descriptor::record_from_words(crate::descriptor::record_words(handle))?;
+        let (addr, bytes) = match decoded {
+            crate::descriptor::DecodedRecord::Constant(at, size) => (at, u64::from(size)),
+            crate::descriptor::DecodedRecord::Staged(r) => {
+                if let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r) {
+                    (at, u64::from(len))
+                } else {
+                    let v = crate::descriptor::view_of_record(&r)?;
+                    crate::descriptor::host::buffer_range(&v)?
+                }
+            }
+        };
+        let mut data = [0u8; 84];
+        if addr == 0
+            || !addr.is_multiple_of(4)
+            || bytes < 84
+            || addr.checked_add(84).is_none()
+            || crate::regions::touches_taken(addr as usize, 84)
+            || crate::regions::touches_owned(addr as usize, 84)
+            || !crate::host::read_into(addr as *const u8, &mut data)
+        {
+            return None;
+        }
+        Some(data)
+    }
+
+    fn pt_direct_di_read_proj_keys(&self) -> Option<[u32; crate::rt::pt_direct_di::PL_RECORDS as usize]> {
+        let &Root::Table(table) = self.roots_ref(true).first()? else {
+            return None;
+        };
+        let view = crate::descriptor::view(table.checked_add(32 * 34)?)?;
+        let (addr, len) = crate::descriptor::host::buffer_range(&view)?;
+        let count = usize::try_from(len / 512).ok()?.min(crate::rt::pt_direct_di::PL_RECORDS as usize);
+        let bytes_len = count.checked_mul(512)?;
+        if addr == 0
+            || !addr.is_multiple_of(4)
+            || bytes_len == 0
+            || addr.checked_add(bytes_len as u64).is_none()
+            || crate::regions::touches_taken(addr as usize, bytes_len)
+            || crate::regions::touches_owned(addr as usize, bytes_len)
+        {
+            return None;
+        }
+        let mut raw = vec![0u8; bytes_len];
+        if !crate::host::read_into(addr as *const u8, &mut raw) {
+            return None;
+        }
+        Some(crate::rt::pt_direct_di::extract_proj_keys(&raw, count))
+    }
+
+    fn pt_direct_di_observe_compute(&self, hash: &str) {
+        let frame = crate::queue::presented().saturating_add(1);
+        match hash {
+            "a53a7977fe762268" => {
+                if let Some(&Root::Table(b)) = self.roots_ref(true).get(1)
+                    && let Some(v) = b.checked_add(32).and_then(crate::descriptor::view)
+                    && matches!(crate::descriptor::host::buffer_range(&v), Some((1.., 340)))
+                    && let Ok(words) = <[u32; 85]>::try_from(self.probe_view_words(true, 1, 8, 0, 85))
+                {
+                    crate::rt::pt_direct_di::note_sun_words(frame, &words);
+                }
+            }
+            "f22a76fcb967ee59" => {
+                let far = self.structure_view_address(true, 1, 8);
+                let near = self.structure_view_address(true, 1, 24);
+                crate::rt::pt_direct_di::note_tlas_titles(frame, near, far);
+            }
+            "f0c91b4d2578f5bf" => {
+                crate::rt::pt_direct_di::note_gather_inputs(
+                    frame,
+                    self.resolve_table_view(true, 0, 110 * 8),
+                    None,
+                    self.resolve_table_view(true, 0, 73 * 8),
+                    self.resolve_table_view(true, 0, 94 * 8),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            h if crate::pt::PRODUCERS.contains(&h) => {
+                let to_raw = |entry: u64, stride: u64| -> Option<crate::rt::pt_direct_di::RawBufferCapture> {
+                    let b = self.resolve_hs2_light_buffer(entry, stride)?;
+                    // SAFETY: live D3D12 resource retained by `b`.
+                    let base_va = unsafe { b.resource.GetGPUVirtualAddress() };
+                    let logical_va = b.gpu_va.checked_add(u64::from(b.byte_bias))?;
+                    let byte_offset = logical_va.checked_sub(base_va)?;
+                    let byte_len = u64::from(b.count).checked_mul(stride)?;
+                    Some(crate::rt::pt_direct_di::RawBufferCapture {
+                        resource: b.resource,
+                        byte_offset,
+                        byte_len,
+                        count: b.count,
+                    })
+                };
+                let cam = (|| {
+                    let t128 = self.pt_direct_di_read_t128()?;
+                    let words = self.probe_view_words(true, 1, 136, 0, 51);
+                    let view = crate::rr::View::of_constants(&words)?;
+                    let world_pos = [-view.position[0], -view.position[1], -view.position[2]];
+                    crate::rt::pt_direct_di::parse_t128_camera(&t128, world_pos)
+                })();
+                let sun_power = self
+                    .probe_view_words(true, 0, 28 * 8, 1808, 1)
+                    .first()
+                    .copied()
+                    .map(f32::from_bits);
+                let sun_scale = self
+                    .probe_view_words(true, 0, 36 * 8, 180, 1)
+                    .first()
+                    .copied()
+                    .map(f32::from_bits);
+                let env_scale_buf = to_raw(36, 4).and_then(|b| {
+                    const ENV_SCALE_OFF: u64 = 180;
+                    const ENV_SCALE_LEN: u64 = 4;
+                    if b.byte_len < ENV_SCALE_OFF + ENV_SCALE_LEN {
+                        return None;
+                    }
+                    Some(crate::rt::pt_direct_di::RawBufferCapture {
+                        resource: b.resource,
+                        byte_offset: b.byte_offset.checked_add(ENV_SCALE_OFF)?,
+                        byte_len: ENV_SCALE_LEN,
+                        count: 1,
+                    })
+                });
+                let sun_radius = {
+                    let ap = self.probe_view_words(true, 0, 28 * 8, 280, 2);
+                    if ap.len() == 2 {
+                        let tan_r = f32::from_bits(ap[0]);
+                        let cos_r = f32::from_bits(ap[1]);
+                        if tan_r.is_finite()
+                            && cos_r.is_finite()
+                            && tan_r > 0.0
+                            && tan_r <= 0.08
+                            && (cos_r - 1.0 / (1.0 + tan_r * tan_r).sqrt()).abs() < 1e-4
+                        {
+                            Some(tan_r.atan())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let sun_near_radius = self
+                    .probe_view_words(true, 0, 28 * 8, 1992, 1)
+                    .first()
+                    .copied()
+                    .map(f32::from_bits)
+                    .map(f32::abs);
+                let proj_keys = self.pt_direct_di_read_proj_keys();
+                crate::rt::pt_direct_di::note_gather_inputs(
+                    frame,
+                    self.resolve_table_view(true, 0, 86 * 8),
+                    self.resolve_table_view(true, 1, 5 * 8),
+                    self.resolve_table_view(true, 0, 70 * 8),
+                    self.resolve_table_view(true, 0, 78 * 8),
+                    to_raw(34, 512),
+                    to_raw(37, 16),
+                    cam,
+                    sun_power,
+                    sun_scale,
+                    env_scale_buf,
+                    sun_radius,
+                    sun_near_radius,
+                    proj_keys,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_table_view(
+        &self,
+        compute: bool,
+        slot: u8,
+        offset_dwords: u32,
+    ) -> Option<View> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        crate::descriptor::view(table + u64::from(offset_dwords) * 4)
+    }
+
+    fn resolve_hs2_light_buffer(
+        &self,
+        entry: u64,
+        stride: u64,
+    ) -> Option<crate::rt::pt_hybrid_shift::LightBufferBinding> {
+        let &Root::Table(table) = self.roots_ref(true).first()? else {
+            return None;
+        };
+        let view = crate::descriptor::view(table.checked_add(32 * entry)?)?;
+        let (base, len) = crate::descriptor::host::buffer_range(&view)?;
+        if base == 0 || base.checked_add(len).is_none() || len < stride || !len.is_multiple_of(stride) {
+            return None;
+        }
+        let count = u32::try_from(len / stride).ok()?;
+        let (shadow, addr, _) = crate::descriptor::host::try_buffer_copy(&view).ok()??;
+        let gpu_addr = shadow.gpu(addr);
+        if gpu_addr == 0 {
+            return None;
+        }
+        let aligned_va = gpu_addr & !15u64;
+        let byte_bias = (gpu_addr - aligned_va) as u32;
+        // SAFETY: `shadow.buffer` is a live D3D12 resource retained by `shadow`.
+        let base_va = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+        if aligned_va < base_va {
+            return None;
+        }
+        Some(crate::rt::pt_hybrid_shift::LightBufferBinding {
+            resource: shadow.buffer.clone(),
+            gpu_va: aligned_va,
+            byte_bias,
+            count,
+        })
     }
 
     fn resolve_table_resource(
@@ -8760,20 +9685,708 @@ impl State {
         }
     }
 
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+    /// Both trace replacements write the first distance to entry 18, channel X.
+    /// Only inspect already materialized textures. Work lists can be sparse or
+    /// indirect, so a valid layout is evidence for the log, never a live guide.
+    fn pt_trace_size(&self, stage: &crate::pipeline::host::Stage) -> Option<[u32; 2]> {
+        if !stage.translated().replaced {
+            return None;
+        }
+        let mut tables = stage.plan.tables.iter().filter(|plan| {
+            plan.named.get(17..20).is_some_and(|entries| {
+                entries.iter().all(|e| *e == Some(ResourceType::Uav))
+            })
+        });
+        let slot = tables.next()?.slot;
+        if tables.next().is_some() {
+            return None;
+        }
+        let &Root::Table(base) = self.roots_ref(true).get(usize::from(slot))? else {
+            return None;
+        };
+        let mut size = None;
+        let mut seen = [0usize; 3];
+        for (i, entry) in [17u64, 18, 19].into_iter().enumerate() {
+            let View::Unordered(resource, 0, view) = crate::descriptor::view(base.checked_add(entry * 32)?)? else {
+                return None;
+            };
+            if resource == 0 || seen[..i].contains(&resource) {
+                return None;
+            }
+            seen[i] = resource;
+            let pin = crate::resource::held_texture(resource)?;
+            let copy = crate::resource::host_copy_made(pin.get())?;
+            // SAFETY: copy holds an existing D3D12 texture for this query.
+            let desc = unsafe { copy.texture.GetDesc() };
+            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+                || desc.MipLevels != 1 || desc.SampleDesc.Count != 1
+                || !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                || view.is_some_and(|v| v[1] != D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 || v[2] != 0 || v[3] != 0)
+            {
+                return None;
+            }
+            // Format 34 is the RG16F layout observed in both DILH grids.
+            if entry == 18 && (desc.Format.0 != 34 || view.is_some_and(|v| !matches!(v[0], 0 | 34))) {
+                return None;
+            }
+            let shape = [u32::try_from(desc.Width).ok()?, desc.Height];
+            if shape.contains(&0) || *size.get_or_insert(shape) != shape {
+                return None;
+            }
+        }
+        size
+    }
+
+    fn pt_sun_witness(&self, source:bool)->Option<crate::pt_material::SunWitness> {
+        let entries=if source {[(1,13),(0,65),(0,52),(0,60),(0,67),(0,83),(0,90)]}
+            else {[(0,91),(0,87),(0,69),(0,82),(0,89),(0,110),(0,117)]};
+        let mut views=[0;7];
+        for (i,(slot,k)) in entries.into_iter().enumerate() {
+            views[i]=self.resolve_table_resource(true,slot,k*8)?;
+        }
+        Some(views)
+    }
+    fn pt_sun_record(&self) {
+        let Some(views)=self.pt_sun_witness(true) else {return;};
+        let Some(&Root::Table(b))=self.roots_ref(true).get(1) else {return;};
+        let Some(v)=b.checked_add(32).and_then(crate::descriptor::view) else {return;};
+        if !matches!(crate::descriptor::host::buffer_range(&v),Some((1..,340))) {return;}
+        let Ok(words)=<[u32;85]>::try_from(self.probe_view_words(true,1,8,0,85)) else {return;};
+        let frame=crate::frame::current();
+        if crate::pt::trace() && frame%240<2 {
+            tracing::info!(frame,witness=crate::pt::short(views),dir=?words[72..75].iter().copied().map(f32::from_bits).collect::<Vec<_>>(),
+                  rgb=?words[79..82].iter().copied().map(f32::from_bits).collect::<Vec<_>>(),"PT_ENV source");
+        }
+        crate::pt_material::publish_sun(frame,views,words);
+    }
+    fn pt_camera_sky(&self)->bool {
+        let Some(&Root::Table(table))=self.roots_ref(true).first() else {return false;};
+        let Some(v)=table.checked_add(32*117).and_then(crate::descriptor::view) else {return false;};
+        let View::Shader(resource,Some(view))=crate::descriptor::host::placed_texture(&v).unwrap_or(v) else {return false;};
+        if view[1]!=D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 || !matches!(view[0],0|26){return false;}
+        let Some(pin)=crate::resource::held_texture(resource) else{return false;};
+        let Some(copy)=crate::resource::host_copy_made(pin.get()) else{return false;};
+        // SAFETY: retained by copy.
+        let desc=unsafe {copy.texture.GetDesc()};
+        desc.Format.0==26 && desc.Width==128 && desc.Height==128 && desc.DepthOrArraySize>=6
+    }
+    fn pt_directional_view(&self,list:&HostList,bounds:bool,token:u32,bits:u32,entries:u32,expanded:bool,tag:u32,near:Option<(u64,u64)>,projection_samplers:u32)->Option<(u64,u32)> {
+        let frame=crate::frame::current();
+        let views=self.pt_sun_witness(false);
+        let data=views.and_then(|v|crate::pt_material::read_sun(frame,v));
+        let ok=bounds && token!=0;
+        let mut flags=if ok {bits | (4*u32::from(data.is_some())) | (8*u32::from(self.pt_camera_sky()))} else {0};
+        let (gpu,to)=list.scratch(512)?;
+        let mut src=[0u32;128];
+        let start=if expanded {
+            if crate::pt_material::witnessed() {
+                let count=|entry:u64,stride:u64|->Option<u32>{
+                    let &Root::Table(table)=self.roots_ref(true).first()? else {return None;};
+                    let view=crate::descriptor::view(table.checked_add(32*entry)?)?;
+                    let (base,len)=crate::descriptor::host::buffer_range(&view)?;
+                    if base==0 || base.checked_add(len).is_none() || len<stride || len%stride!=0 {return None;}
+                    u32::try_from(len/stride).ok()
+                };
+                if let (Some(a),Some(b),Some(c))=(count(34,512),count(37,16),count(44,4)) {
+                    src[92..95].copy_from_slice(&[a,b,c]);
+                    if ok {
+                        flags|=64;
+                        self.pt_dump_lights_once(list, a, b);
+                    }
+                }
+                // Prevent a stale shader or unrelated buffer being used as
+                // the region table. It is a structured SRV in this same set.
+                if ok && tag!=0 && crate::pt_material::region()
+                    && let Some(&Root::Table(t))=self.roots_ref(true).first()
+                    && let Some(view)=t.checked_add(32).and_then(crate::descriptor::view)
+                {
+                    let layout=crate::descriptor::host::view_elements(&view);
+                    let regions=count(1,68).filter(|n|(1..=8192).contains(n));
+                    if let (Some((68,false,0)),Some(n))=(layout,regions) {
+                        flags|=n<<16;
+                    }
+                    if crate::pt::trace() && frame%240==0 {
+                        tracing::info!(frame,?layout,?regions,"PT_ENV region table");
+                    }
+                }
+                src[95]=tag;
+                if ok && (flags & 64) != 0 && tag != 0 {
+                    self.pt_projection_upload(list,&mut src,frame,token,tag,near,projection_samplers);
+                }
+                if crate::pt::trace() && frame%240<2 {
+                    tracing::info!(frame,token,tag,counts=?&src[92..95],"PT_ENV lights");
+                }
+            }
+            src[..4].copy_from_slice(&[token,flags,entries,1]);
+            4
+        }else{0};
+        if let Some(record)=data {src[start..start+85].copy_from_slice(&record);}
+        // SAFETY: allocated 512 bytes on this list, 256-byte aligned, immutable.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(),to,512); }
+        if crate::pt::trace() && frame%240<2 {
+            tracing::info!(frame,token,bounds,flags,witness=?views.map(crate::pt::short),"PT_ENV gather");
+        }
+        Some((gpu,flags))
+    }
+
+    fn pt_dump_lights_once(&self, list: &HostList, rec_count: u32, pal_count: u32) {
+        let Some(target) = crate::pt_config::get().diagnostics.dump_lights.map(u64::from) else {
+            return;
+        };
+        static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let disp_frame = crate::queue::presented().saturating_add(1);
+        if disp_frame < target || DUMPED.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let Some(&Root::Table(table)) = self.roots_ref(true).first() else {
+            return;
+        };
+        let Some(recs_bytes) = (rec_count as usize)
+            .checked_mul(512)
+            .filter(|&n| n > 0 && n <= 16 * 1024 * 1024)
+        else {
+            return;
+        };
+        let Some(pal_bytes) = (pal_count as usize)
+            .checked_mul(16)
+            .filter(|&n| n > 0 && n <= 4 * 1024 * 1024)
+        else {
+            return;
+        };
+        let resolve_gpu = |entry: u64, expected_bytes: usize| -> Option<(ID3D12Resource, u64, usize)> {
+            let view = crate::descriptor::view(table.checked_add(32 * entry)?)?;
+            let (shadow, addr, _) = crate::descriptor::host::try_buffer_copy(&view).ok()??;
+            // SAFETY: `shadow.buffer` is a live D3D12 resource retained by `shadow`.
+            let (base_va, width) = unsafe {
+                (shadow.buffer.GetGPUVirtualAddress(), shadow.buffer.GetDesc().Width)
+            };
+            let gpu_addr = shadow.gpu(addr);
+            if gpu_addr < base_va {
+                return None;
+            }
+            let offset = gpu_addr - base_va;
+            let avail = width.saturating_sub(offset).min(shadow.left(addr));
+            let copy_len = (expected_bytes as u64).min(avail) as usize;
+            if copy_len == 0 {
+                return None;
+            }
+            Some((shadow.buffer.clone(), offset, copy_len))
+        };
+        let Some((recs_res, recs_off, recs_copy_len)) = resolve_gpu(34, recs_bytes) else {
+            return;
+        };
+        let Some((pal_res, pal_off, pal_copy_len)) = resolve_gpu(37, pal_bytes) else {
+            return;
+        };
+        let total_bytes = recs_bytes + pal_bytes;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(readback) = host.read_back_buffer(crate::hostmem::Pool::Diagnostics, total_bytes as u64) else {
+            tracing::warn!(total_bytes, "PT_DUMP_LIGHTS failed to allocate GPU readback buffer");
+            return;
+        };
+        if DUMPED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let out_path = crate::pt_config::get()
+            .diagnostics
+            .dump_lights_out
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("pt-lights-dump.bin"));
+
+        list.note_gpu_work();
+        list.keep(&recs_res);
+        list.keep(&pal_res);
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        // SAFETY: `list` is open; `recs_res` and `pal_res` are live enhanced-barrier shadow
+        // buffers kept on `list` with ranges verified within `Width`; `readback` is a
+        // `D3D12_HEAP_TYPE_READBACK` buffer in `COPY_DEST` of size `total_bytes`, kept alive
+        // by `LightsDumpSample` until the submission fence completes.
+        unsafe {
+            list.list.CopyBufferRegion(&readback, 0, &recs_res, recs_off, recs_copy_len as u64);
+            list.list.CopyBufferRegion(
+                &readback,
+                recs_bytes as u64,
+                &pal_res,
+                pal_off,
+                pal_copy_len as u64,
+            );
+        }
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+
+        struct LightsDumpSample {
+            readback: ID3D12Resource,
+            disp_frame: u64,
+            rec_count: u32,
+            pal_count: u32,
+            recs_bytes: usize,
+            pal_bytes: usize,
+            recs_copy_len: usize,
+            pal_copy_len: usize,
+            out_path: std::path::PathBuf,
+            submitted: std::sync::atomic::AtomicU64,
+        }
+        impl LightsDumpSample {
+            fn on_submit(&self) {
+                self.submitted.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        impl Drop for LightsDumpSample {
+            fn drop(&mut self) {
+                if self.submitted.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    return;
+                }
+                let total_bytes = self.recs_bytes + self.pal_bytes;
+                let range = windows::Win32::Graphics::Direct3D12::D3D12_RANGE {
+                    Begin: 0,
+                    End: total_bytes,
+                };
+                let mut ptr = std::ptr::null_mut();
+                let mut raw = vec![0u8; total_bytes];
+                // SAFETY: `HostList::clear` drops deferred closures only after the
+                // submission fence completes. Read-only copy of `total_bytes`, then unmap.
+                let mapped = unsafe {
+                    if let Err(err) = self.readback.Map(0, Some(&range), Some(&mut ptr)) {
+                        tracing::warn!(%err, "PT_DUMP_LIGHTS readback map failed");
+                        return;
+                    }
+                    let ok = !ptr.is_null();
+                    if ok {
+                        std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), raw.as_mut_ptr(), total_bytes);
+                    }
+                    self.readback.Unmap(
+                        0,
+                        Some(&windows::Win32::Graphics::Direct3D12::D3D12_RANGE { Begin: 0, End: 0 }),
+                    );
+                    ok
+                };
+                if !mapped {
+                    tracing::warn!("PT_DUMP_LIGHTS readback mapping returned null");
+                    return;
+                }
+                let hdr_flags = u32::from(self.recs_copy_len == self.recs_bytes)
+                    | (u32::from(self.pal_copy_len == self.pal_bytes) << 1);
+                let payload = build_pld1_payload(
+                    self.disp_frame,
+                    self.rec_count,
+                    self.pal_count,
+                    self.recs_bytes,
+                    self.pal_bytes,
+                    hdr_flags,
+                    &raw[..self.recs_copy_len],
+                    &raw[self.recs_bytes..self.recs_bytes + self.pal_copy_len],
+                );
+                let nz = payload[32..32 + self.recs_bytes].iter().filter(|&&b| b != 0).count();
+                let pnz = payload[32 + self.recs_bytes..].iter().filter(|&&b| b != 0).count();
+                if let Some(parent) = self.out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = self.out_path.with_extension("bin.tmp");
+                let write_res = std::fs::write(&tmp, &payload).and_then(|()| {
+                    if let Err(err) = std::fs::rename(&tmp, &self.out_path) {
+                        if self.out_path.exists() {
+                            let _ = std::fs::remove_file(&self.out_path);
+                            std::fs::rename(&tmp, &self.out_path)
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                            Err(err)
+                        }
+                    } else {
+                        Ok(())
+                    }
+                });
+                match write_res {
+                    Ok(()) => tracing::info!(
+                        "PT_DUMP_LIGHTS wrote {} frame={} recs={} pal={} nonzero={} pal_nonzero={} source=gpu",
+                        self.out_path.display(),
+                        self.disp_frame,
+                        self.rec_count,
+                        self.pal_count,
+                        nz,
+                        pnz,
+                    ),
+                    Err(err) => tracing::warn!(
+                        path = %self.out_path.display(),
+                        %err,
+                        "PT_DUMP_LIGHTS write failed"
+                    ),
+                }
+            }
+        }
+        let sample = LightsDumpSample {
+            readback,
+            disp_frame,
+            rec_count,
+            pal_count,
+            recs_bytes,
+            pal_bytes,
+            recs_copy_len,
+            pal_copy_len,
+            out_path,
+            submitted: std::sync::atomic::AtomicU64::new(0),
+        };
+        list.defer_host(move || sample.on_submit());
+    }
+
+    fn pt_observe(&self, p: &HostPipeline, groups: Option<[u32; 3]>) {
+        if p.stages.len()==1 && p.stages[0].shader.hash.as_str()=="a53a7977fe762268"
+            && crate::pt_material::environment() {
+            self.pt_sun_record();
+        }
+        use std::fmt::Write as _;
+        if !crate::pt::trace() { return; }
+        let frame = crate::queue::presented() + 1;
+        for stage in &p.stages {
+            let hash=stage.shader.hash.as_str();
+            if frame % 600 != 0 && !crate::pt::observe_native(hash) && !stage.translated().replaced && !stage.fallback && !stage.lean &&
+               !stage.plan.structure_user.iter().any(Option::is_some) {continue;}
+            if !crate::pt::should_log(hash, frame) {continue;}
+            let mut views=String::new();
+            for (k,maybe) in stage.plan.structure_user.iter().enumerate() {
+                if let Some((slot,dword))=*maybe {
+                    let name=if slot==crate::pt::HOST_SCENE {crate::pt::scene()} else {self.structure_view_address(true,slot,dword)};
+                    let t=name.map(crate::pt::short).unwrap_or_default();
+                    let _=write!(views," t{k}@{slot}/{}={t:08x}",dword/8);
+                }
+            }
+            for table in &stage.plan.tables {
+                for (entry,kind) in table.named.iter().enumerate() {
+                    let name=match kind {Some(ResourceType::Srv)=>"s",Some(ResourceType::Uav)=>"u",_=>continue};
+                    let slot=table.slot;
+                    let Some(r)=self.resolve_table_resource(true,slot,(entry*8) as u32) else {continue;};
+                    let Some(desc)=crate::pt::describe(r) else {continue;};
+                    let _=write!(views," {name}{slot}/{entry}={desc}");
+                }
+            }
+            // Read metadata only. Omit addresses, raw constants and unretained textures.
+            if crate::pt::PRODUCERS.contains(&hash) || matches!(hash, "75aa1158d1443760" | "a53a7977fe762268") {
+                if let Some(&Root::Table(table))=self.roots_ref(true).first() {
+                    for entry in [1u64,23,28,30,34,35,37,44,48,52,58,70,78,79,86,87,91,92,94,95,100,107,113] {
+                        let Some(View::Shader(r,_))=crate::descriptor::view(table+entry*32) else {continue;};
+                        if let Some(desc)=crate::pt::describe(r){
+                            let _=write!(views," ext{entry}={desc}");
+                        } else {
+                            let _=write!(views," raw{entry}={:08x}",crate::pt::short(r));
+                        }
+                    }
+                }
+            }
+            if crate::pt::PRODUCERS.contains(&hash) || matches!(hash,
+                "75aa1158d1443760" | "a53a7977fe762268" | "6bb493a39685ddcc" |
+                "b48d48f8304e5bd3" | "9f1e01df5796c330" | "f22a76fcb967ee59") {
+                for (si,entries) in [(0usize,&[28u64,31,36,49,69,82,89,110][..]),(1,&[0,1,3,5][..])] {
+                    let Some(&Root::Table(table))=self.roots_ref(true).get(si) else {continue;};
+                    for &e in entries {
+                        let Some(addr)=table.checked_add(e*32) else{continue;};
+                        let Some(v)=crate::descriptor::view(addr) else{continue;};
+                        if let View::Shader(r,_)=&v && let Some(d)=crate::pt::describe(*r) {
+                            let _=write!(views," ext{si}/{e}={d}");
+                        } else if let Some(b)=crate::descriptor::host::buffer_range(&v) {
+                            let _=write!(views," buf{si}/{e}={:08x}.{}",crate::pt::short(b),b.1);
+                        }
+                    }
+                }
+            }
+            let camera = match hash {
+                "41d9434155880e8a"|"6d7fe7745ab9c6d8"=>Some(168),
+                "71883e40620a567a"=>Some(152),
+                "81c535cf85fd9fd5"|"4031c6c05fa7ec48"|"3c9d23fa83d63d43"=>Some(144),
+                "6547aeeef562cc81"|"0ffd3b911e35e7d0"=>Some(160),
+                "2dc364df5d3278b8"|"940c2635dc1312f4"=>Some(136),
+                _=>None
+            };
+            if let Some(off)=camera {
+                let words=self.probe_view_words(true,1,off,0,120);
+                if let Some(top) = words.get(..51) {
+                    let _=write!(views," view={:08x}",crate::pt::short(top));
+                }
+            }
+            let actual=stage.translated().replaced && !stage.fallback && !stage.lean;
+            self.pt_ao_slots(true,hash,frame,&mut views);
+            tracing::info!("PT_BIND frame={frame} hash={hash} active={} grid={groups:?}{views}",actual as u8);
+        }
+    }
+
+    fn prefix_cb(&self)->Option<[u32;51]> {
+        let &Root::Table(table)=self.roots_ref(true).get(1)? else{return None;};
+        let handle=table.checked_add(13*32)?;
+        let View::Constant(addr,size)=crate::descriptor::view(handle)? else{return None;};
+        let mut bytes=[0u8;204];
+        if addr==0 || size<204 || !addr.is_multiple_of(4) || addr.checked_add(204).is_none() ||
+            crate::regions::touches_taken(addr as usize,204) ||
+            crate::regions::touches_owned(addr as usize,204) ||
+            !crate::host::read_into(addr as *const u8,&mut bytes) {return None;}
+        Some(std::array::from_fn(|i|u32::from_le_bytes([bytes[i*4],bytes[i*4+1],bytes[i*4+2],bytes[i*4+3]])))
+    }
+
+    // Only read the nine ray coefficients and two inverse dimensions
+    // actually consumed by f22a. Same guards as the promoted gather lens.
+    fn pt_early_basis(&self, entry: u64) -> Option<[u32;11]> {
+        if !matches!(entry,3|5) { return None; }
+        let &Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
+        let handle = table.checked_add(entry * 32)?;
+        let decoded = crate::descriptor::record_from_words(crate::descriptor::record_words(handle))?;
+        let (addr, bytes) = match decoded {
+            crate::descriptor::DecodedRecord::Constant(at, size) => (at, u64::from(size)),
+            crate::descriptor::DecodedRecord::Staged(r) => {
+                if let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r) {
+                    (at, u64::from(len))
+                } else {
+                    let v = crate::descriptor::view_of_record(&r)?;
+                    crate::descriptor::host::buffer_range(&v)?
+                }
+            }
+        };
+        let mut data = [0u8; 84];
+        if addr == 0 || !addr.is_multiple_of(4) || bytes < 84 || addr.checked_add(84).is_none()
+            || crate::regions::touches_taken(addr as usize, 84)
+            || crate::regions::touches_owned(addr as usize, 84)
+            || !crate::host::read_into(addr as *const u8, &mut data) {
+            return None;
+        }
+        let out: [u32;11] = std::array::from_fn(|i| {
+            let at=4*if i<9 {i+4} else {i+10};
+            u32::from_le_bytes(data[at..at+4].try_into().unwrap())
+        });
+        let f=out.map(f32::from_bits);
+        (f[..9].iter().all(|v|v.abs()<16.0) &&
+            f[9..].iter().all(|v|*v>=1.0/16384.0 && *v<0.05)).then_some(out)
+    }
+
+    fn pt_native_rays(&self, stage: &crate::pipeline::host::Stage) -> Option<crate::rr::rays::Basis> {
+        // The promoted t128 root SRV. Its low address bias restores the
+        // logical start of the view, including any FirstElement offset.
+        if !stage.promoted_srvs.iter().any(|&(i,s,e,n,_)| i == 0 && s == 1 && e == 3 && n >= 84) {
+            return None;
+        }
+        let &Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
+        let handle = table.checked_add(3 * 32)?;
+        let decoded = crate::descriptor::record_from_words(crate::descriptor::record_words(handle))?;
+        let (addr, bytes) = match decoded {
+            crate::descriptor::DecodedRecord::Constant(at, size) => (at, u64::from(size)),
+            crate::descriptor::DecodedRecord::Staged(r) => {
+                if let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r) {
+                    (at, u64::from(len))
+                } else {
+                    let v = crate::descriptor::view_of_record(&r)?;
+                    crate::descriptor::host::buffer_range(&v)?
+                }
+            }
+        };
+        let mut data = [0u8; 84];
+        if addr == 0 || !addr.is_multiple_of(4) || bytes < 84 || addr.checked_add(84).is_none()
+            || crate::regions::touches_taken(addr as usize, 84)
+            || crate::regions::touches_owned(addr as usize, 84)
+            || !crate::host::read_into(addr as *const u8, &mut data) {
+            return None;
+        }
+        // The title chooses between its two depth inputs on the GPU after
+        // constructing the ray. Use only the common XY camera basis. Our
+        // separate trace always reads the very same depth texture as NGX.
+        Some(crate::rr::rays::Basis::read(&data))
+    }
+
+    fn pt_camera_binding(&self, stage: &crate::pipeline::host::Stage, ow:&mut Option<crate::rr::candidate::prefix::ownership::Stamp>) {
+        use crate::rr::pt;
+        let hash = stage.shader.hash.as_str();
+        if self.pt_packet.is_none() && matches!(hash,"f22a76fcb967ee59"|"2dc364df5d3278b8"|"940c2635dc1312f4")
+            && crate::rr::guide_audit::enabled() {
+            // Zero serial intentionally. Do not sample a later serial and claim
+            // it belongs to this dispatch. Only bind_* records have exact ownership.
+            let tag=match hash {"f22a76fcb967ee59"=>"no_w","2dc364df5d3278b8"=>"no_a",_=>"no_b"};
+            let status=u64::from(stage.fallback) | (u64::from(stage.lean)<<1)
+                | (u64::from(stage.pt_material.is_some())<<2);
+            crate::rr::candidate::prefix::missing();
+            crate::rr::guide_audit::note(tag,crate::queue::presented()+1,0,status);
+        }
+        if hash=="f22a76fcb967ee59" && !stage.fallback && !stage.lean && stage.translated().replaced {
+            if crate::rr::candidate::prefix::enabled() {
+                crate::rr::candidate::prefix::w(self.pt_packet,self.prefix_cb(),self.pt_early_basis(5));
+            }
+            crate::rr::candidate::prefix::ownership::packet(ow,self.pt_packet,crate::rr::candidate::prefix::ownership::W);
+            crate::rr::candidate::witness(self.pt_packet);
+            return;
+        }
+        let opaque = match hash {
+            "4031c6c05fa7ec48" => pt::OPAQUE_STATS,
+            "81c535cf85fd9fd5" => pt::OPAQUE,
+            "3c9d23fa83d63d43" => pt::OPAQUE_2,
+            "f0c91b4d2578f5bf" | "2dc364df5d3278b8" | "940c2635dc1312f4" |
+            "41d9434155880e8a" | "6d7fe7745ab9c6d8" => 0,
+            _ => return,
+        };
+        // These three opaque resolves are title shaders. Their source
+        // descriptor tables remain authoritative without a replacement.
+        if opaque == 0 && (stage.fallback || stage.lean || !stage.translated().replaced) {
+            return;
+        }
+        let frame = crate::queue::presented() + 1;
+        let resource = |slot: u8, entry: u32, uav: bool| {
+            let &Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else { return None };
+            let view = crate::descriptor::view(table.checked_add(u64::from(entry) * 32)?)?;
+            match (uav, view) {
+                (false, View::Shader(r, _)) | (true, View::Unordered(r, 0, _)) if r != 0 => Some(r),
+                _ => None,
+            }
+        };
+        if opaque != 0 {
+            // All three hashes use t59 at 0/94, t410 at 1/12 and b0
+            // at 1/18 (144 dwords). Alpha and water have different tables.
+            let shape = |r: usize, format: i32| {
+                let pin = crate::resource::held_texture(r)?;
+                let copy = crate::resource::host_copy_made(pin.get())?;
+                // SAFETY: the held host copy owns this texture through GetDesc.
+                let d = unsafe { copy.texture.GetDesc() };
+                if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1
+                    || d.SampleDesc.Count != 1 || d.Format.0 != format || d.Width == 0 || d.Height == 0
+                {
+                    return None;
+                }
+                Some([u32::try_from(d.Width).ok()?, d.Height])
+            };
+            let pair = (|| {
+                let depth = resource(0, 94, false)?;
+                let spec = resource(1, 12, false)?;
+                let size = shape(depth, 19)?;
+                (shape(spec, 87)? == size).then_some(([depth, spec], size))
+            })();
+            let words = self.probe_view_words(true, 1, 144, 0, 51);
+            pt::opaque_camera(frame, opaque, pair, &words);
+            return;
+        }
+        // The material pass links the actual base colour and normal targets
+        // to the depth and specular-normal pair seen by both consumers.
+        if hash == "f0c91b4d2578f5bf" {
+            let serial=crate::rr::candidate::serial();
+            if let (Some(depth), Some(spec), Some(base), Some(normals)) =
+                (resource(0, 110, false), resource(1, 3, true), resource(0, 73, false), resource(0, 146, false))
+            {
+                let f0=resource(0,94,false);
+                if serial!=0 {
+                    crate::rr::candidate::prefix::ownership::begin(ow,serial,frame,crate::rr::candidate::prefix::ownership::M);
+                    crate::rr::candidate::material(serial,frame,[depth,spec],[base,normals,f0.unwrap_or(0)]);
+                }
+                pt::material(frame, [depth, spec], [base, normals], f0);
+            }
+            return;
+        }
+        let (source, depth_entry, normal_entry, cb, grid) = match hash {
+            "2dc364df5d3278b8" => (pt::PRIMARY_A, 86, 10, 136, None),
+            "940c2635dc1312f4" => (pt::PRIMARY_B, 86, 10, 136, None),
+            _ => {
+                // The other 6d7f invocation has a dummy 1x1 entry 17 and
+                // lacks the specular normal. It can appear in either order.
+                let Some(size) = self.pt_trace_size(stage) else { return };
+                (pt::TRACE, 94, 9, 168, Some(size))
+            }
+        };
+        if let (Some(depth), Some(spec)) =
+            (resource(0, depth_entry, false), resource(1, normal_entry, false))
+        {
+            let words = self.probe_view_words(true, 1, cb, 0, 51);
+            // Only CS_FinalGather_1_1_1_0 includes this base colour SRV.
+            let (base, specular) = if source == pt::PRIMARY_B {
+                (resource(0, 70, false), resource(0, 78, false))
+            } else { (None, None) };
+            let rays = if source != pt::TRACE && crate::rr::rays::enabled() {
+                self.pt_native_rays(stage)
+            } else { None };
+            if source!=pt::TRACE {
+                crate::rr::candidate::prefix::ownership::packet(ow,self.pt_packet,if source==pt::PRIMARY_A {crate::rr::candidate::prefix::ownership::A}else{crate::rr::candidate::prefix::ownership::B});
+                crate::rr::candidate::primary(self.pt_packet,frame,[depth,spec],source,&words,
+                    base.zip(specular).map(|(a,b)|[a,b]),rays);
+            }
+            pt::camera(frame, [depth, spec], source, &words, grid, base, specular, rays);
+        }
+    }
+
+    fn rr_auto_image(&self,slot:u8,entry:u32,write:bool)->Option<usize> {
+        let &Root::Table(table)=self.roots_ref(true).get(usize::from(slot))? else{return None};
+        let raw=crate::descriptor::view(table.checked_add(u64::from(entry)*32)?)?;
+        let view=crate::descriptor::host::placed_texture(&raw).unwrap_or(raw);
+        match (write,view) {
+            (false,View::Shader(id,_)) | (true,View::Unordered(id,0,_)) if id!=0=>Some(id),
+            _=>None,
+        }
+    }
+
+    fn observe_rr_dispatch(&self, p: &HostPipeline, indirect: bool, ow:&mut Option<crate::rr::candidate::prefix::ownership::Stamp>) {
         if !crate::rr::ready() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
-            let words = self.probe_view_words(true, 1, 152, 0, 120);
+        let pt = crate::rr::pt::config();
+        if crate::rr::pt::camera_enabled() {
+            for stage in &p.stages {
+                self.pt_camera_binding(stage,ow);
+            }
+        }
+        if pt.enabled() {
+            for stage in &p.stages {
+                match stage.shader.hash.as_str() {
+                    h if pt.log && temporal_layout(h).is_some() => crate::rr::pt::temporal(),
+                    "63381c3250b287fa" if pt.log => crate::rr::pt::spatial(false),
+                    "ff6fdf23ce0b9048" if pt.log => crate::rr::pt::spatial(true),
+                    "41d9434155880e8a" if pt.hit => crate::rr::pt::trace("mixed", indirect, self.pt_trace_size(stage)),
+                    "6d7fe7745ab9c6d8" if pt.hit => crate::rr::pt::trace("mixed_far", indirect, self.pt_trace_size(stage)),
+                    _ => {}
+                }
+            }
+        }
+        if crate::rr::auto::raw() && p.stages.len()==1 {
+            let stage=&p.stages[0];
+            if matches!(stage.shader.hash.as_str(),crate::rr::auto::STD|crate::rr::auto::OTHER) {
+                if !stage.fallback && !stage.lean && !stage.translated().replaced {
+                    crate::rr::auto::observe_spatial(&stage.shader.hash,|s,e,w|self.rr_auto_image(s,e,w));
+                } else {crate::rr::auto::reset(None);}
+            }
+        }
+        if let Some((hash, (cb_dwords, normal_entry))) = p.stages.iter().find_map(|s| {
+            temporal_layout(s.shader.hash.as_str()).map(|layout| (s.shader.hash.as_str(), layout))
+        }) {
+            let serial=crate::rr::candidate::serial();
+            let words = self.probe_view_words(true, 1, cb_dwords, 0, 120);
+            if hash == "71883e40620a567a" && crate::rr::auto::enabled() {
+                if p.stages.len()==1 && !p.stages[0].fallback && !p.stages[0].lean && !p.stages[0].translated().replaced {
+                    crate::rr::auto::temporal(|s,e,w|self.rr_auto_image(s,e,w), &words);
+                } else {crate::rr::auto::reset(None);}
+            }
             if !words.is_empty() {
-                crate::rr::note_view(&words);
+                let surface=if serial!=0 && p.stages.len()==1 && !p.stages[0].fallback &&
+                    !p.stages[0].lean && !p.stages[0].translated().replaced {
+                    self.rr_auto_image(0,94,false).zip(self.rr_auto_image(1,normal_entry,false)).map(|(d,n)|[d,n])
+                } else {None};
+                crate::rr::note_view(&words,serial,surface);
             }
         }
         if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
+        }
+        if let Some(stage) = p.stages.iter().find(|s| {
+            matches!(s.shader.hash.as_str(), "6d7fe7745ab9c6d8" | "41d9434155880e8a")
+                && self.pt_trace_size(s).is_some()
+        }) {
+            if let Some(resource) = self.resolve_table_resource(true, 1, 80) {
+                crate::rr::note_hit_distance(resource);
+            }
+            if p.stages.len() == 1 && !stage.fallback && !stage.lean {
+                let serial = crate::rr::candidate::serial();
+                let words = self.probe_view_words(true, 1, 168, 0, 120);
+                if !words.is_empty() {
+                    let surface = if serial != 0 {
+                        self.rr_auto_image(0, 94, false)
+                            .zip(self.rr_auto_image(1, 9, false))
+                            .map(|(d, n)| [d, n])
+                    } else {
+                        None
+                    };
+                    crate::rr::note_trace_view(&words, serial, surface);
+                }
+            }
         }
     }
     /// The host slot of the title's slot that the table entry `u` names,
@@ -12372,7 +13985,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => {
+                self.pt_sharc_before_compute(list, p);
+                self.bind(list, p, true)
+            }
             _ => false,
         };
         if !ran {
@@ -12384,8 +14000,10 @@ impl State {
             why("prepare failed");
             return false;
         }
+        let mut ow=None;
         if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.pt_observe(p, None);
+            self.observe_rr_dispatch(p, true,&mut ow);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
@@ -12425,12 +14043,25 @@ impl State {
         let signature = &self.last_sig.2.as_ref().unwrap().0;
         if let Some((param, dword)) = parts {
             unsafe {
+                let uploaded=p.stages.first().is_some_and(|s|s.pt_upload);
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    let base=part*crate::indirect::PART;
+                    if uploaded {
+                        if !pt_set_slice(list,self.pt_split.as_ref(),param,dword,base) {
+                            self.sent.forget(true,param);
+                            return false;
+                        }
+                    } else {
+                        list.list.SetComputeRoot32BitConstant(param,base,dword);
+                    }
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                if uploaded {
+                    let _=pt_set_slice(list,self.pt_split.as_ref(),param,dword,0);
+                } else {
+                    list.list.SetComputeRoot32BitConstant(param,0,dword);
+                }
             }
             self.sent.forget(true, param);
         } else {
@@ -12444,6 +14075,11 @@ impl State {
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
+        }
+        if let Some(s)=ow {crate::rr::candidate::prefix::ownership::recorded(s,list.id(),if max>0{crate::rr::candidate::prefix::ownership::INDIRECT}else{0});}
+        if exec_kind==DISPATCH && self.pt_followup.is_some(){self.pt_followup(list,p);}
+        if exec_kind == DISPATCH {
+            self.pt_sharc_after_compute(list, p);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -16499,4 +18135,333 @@ mod promoted_stage_cache_tests {
             .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
             .is_none());
     }
+}
+
+#[cfg(test)]
+mod pt_dispatch_tests {
+    use super::*;
+    #[test]
+    fn pt_split_root_updates_only_the_group_offset() {
+        let mut words=std::array::from_fn(|i|i as u32*17);
+        words[9]=0;
+        let split=PtSplit { addr:256, words };
+        let sliced=split.slice(9, 3*crate::indirect::PART).unwrap();
+        for i in 0..64 {assert_eq!(sliced[i], if i==9 {3*crate::indirect::PART} else {words[i]});}
+        assert_eq!(split.slice(9,0).unwrap(),words);
+        assert!(split.slice(64,0).is_none());
+    }
+}
+
+struct PtSplit {
+    addr: u64,
+    words: [u32;64],
+}
+impl PtSplit {
+    fn slice(&self,dword:u32,base:u32)->Option<[u32;64]> {
+        let mut data=self.words;
+        *data.get_mut(dword as usize)?=base;
+        Some(data)
+    }
+}
+
+fn pt_upload_words(list:&HostList,data:&[u32;64])->Option<u64> {
+    let (va,to)=list.scratch(256)?;
+    // SAFETY: the list owns this disjoint, aligned 256-byte allocation until reset.
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(),to,256); }
+    Some(va)
+}
+
+unsafe fn pt_set_slice(list:&HostList,split:Option<&PtSplit>,param:u32,dword:u32,base:u32)->bool {
+    let Some(split)=split else{return false;};
+    let addr=if base==0 {split.addr} else {
+        let Some(va)=split.slice(dword,base).and_then(|data|pt_upload_words(list,&data)) else{return false;};
+        va
+    };
+    // SAFETY: the caller checked the dispatch signature uses an uploaded b0.
+    unsafe { list.list.SetComputeRootConstantBufferView(param,addr); }
+    true
+}
+
+#[test]
+fn sampled_light_cast_reports_only_unordered_free_rgb9e5_texture_srvs() {
+    let mut r = [0u32; 14];
+    r[0] = 3;
+    r[8] = 67;
+    let mut v = [0u32; 16];
+    v[1] = 4;
+    v[4] = 7;
+    v[5] = 9;
+    assert_eq!(pt_cast_metadata(&View::Placed(false, r, v)), Some((67, 4, 7, 9)));
+    assert_eq!(pt_cast_metadata(&View::Placed(true, r, v)), None);
+    assert_eq!(pt_cast_metadata(&View::Shader(0, None)), None);
+    v[0]=42;
+    assert_eq!(pt_cast_metadata(&View::Placed(false, r, v)), None);
+    v[0]=67;
+    r[8]=42;
+    v[1]=5;
+    assert_eq!(pt_cast_metadata(&View::Placed(false, r, v)), Some((67,5,7,9)));
+    v[1]=1;
+    assert_eq!(pt_cast_metadata(&View::Placed(false, r, v)), None);
+    v[1]=4;
+    r[0]=1;
+    assert_eq!(pt_cast_metadata(&View::Placed(false, r, v)), None);
+}
+
+// 2D and 2D-array SRVs use the first two union words for the base mip
+// and count. Unordered descriptors and placed buffers have other layouts.
+fn pt_cast_metadata(view:&View)->Option<(u32,u32,u32,u32)> {
+    let View::Placed(false,r,v)=view else{return None;};
+    let format=if v[0]!=0 {v[0]} else {r[8]};
+    (r[0]==3 && format==67 && matches!(v[1],4|5)).then_some((format,v[1],v[4],v[5]))
+}
+
+fn pt_cast_sample(view:&View)->Option<(String,u32,u32,u32,u32)> {
+    let (format,dim,mip,count)=pt_cast_metadata(view)?;
+    let View::Placed(false,r,v)=view else{return None;};
+    if crate::texevents::takes(view) {return None;}
+    let address=u64::from(v[10]) | u64::from(v[11])<<32;
+    let tag=crate::resource::pt_peek_cast(address,r,format)?;
+    Some((tag,format,dim,mip,count))
+}
+
+/// CB0 dword offset in table 1 and specular normal entry index in table 1 for
+/// temporal reflection resolve shaders observed by Ray Reconstruction.
+pub(crate) fn temporal_layout(hash: &str) -> Option<(u32, u32)> {
+    match hash {
+        "71883e40620a567a" => Some((152, 11)),
+        "4031c6c05fa7ec48" | "81c535cf85fd9fd5" | "3c9d23fa83d63d43" => Some((144, 12)),
+        "6547aeeef562cc81" | "0ffd3b911e35e7d0" => Some((160, 12)),
+        _ => None,
+    }
+}
+
+impl State {
+    // Graphics telemetry is sampled only in diagnostic runs. Use the same
+    // session-local anonymization and descriptor layout as PT_BIND.
+    // Private AO audit. Sample only recorded descriptor slots in eight known
+    // material programs and two gathers, only inside existing PT trace rows.
+    // No new resources, shader commands, readbacks, textures or raw addresses.
+    fn pt_ao_slots(&self, compute:bool, hash:&str, frame:u64, views:&mut String) {
+        use std::fmt::Write as _;
+        if frame%600!=0 {return;}
+        let entries:&[u64]=match (compute,hash) {
+            (true,"2dc364df5d3278b8" | "940c2635dc1312f4") => &[52,92,100,107],
+            (false,"01999631eaafe981" | "e3bcc5316b65b7b0") => &[54,61,73,84,94,100,110,124,125,132,137,146,155,158,164],
+            (false,"1cd9bc634417a981" | "48e74d16cbfa45e3" | "60aa3af524b8e3d4" | "7e39ed4b99383eeb") => &[54,61,73,84,94,100,110,124,125,132,146,155,164],
+            (false,"a944b2f732760372" | "e5a6ec7657990b89") => &[54,61,73,75,84,94,100,110,124,125,132,146,155,158,164],
+            _=>return,
+        };
+        let pt = crate::pt_config::get();
+        if !(crate::pt::trace()
+            && pt.live_window.hidden.is_on()
+            && pt.diagnostics.ao_audit.is_on())
+        {
+            return;
+        }
+        let Some(&Root::Table(table))=self.roots_ref(compute).first() else{return;};
+        for &entry in entries {
+            let Some(address)=table.checked_add(32*entry) else {continue;};
+            let tag=match crate::descriptor::view(address) {
+                Some(View::Shader(r,_))=>crate::pt::describe(r).unwrap_or_else(||"unmade".to_owned()),
+                Some(View::Placed(false,r,v)) if r[0]==3=> {
+                    let format=if v[0]==0 {r[8]}else{v[0]};
+                    format!("placed.{}.{}",format,v[1])
+                },
+                _=>"absent".to_owned(),
+            };
+            let _=write!(views," ao0/{entry}={tag}");
+        }
+    }
+
+    fn pt_direct(&self, p:&HostPipeline, frame:u64) {
+        use std::fmt::Write as _;
+        const DIRECT:&[&str]=&["017e20bf5d2a2258","01999631eaafe981","0267195778c9df59","0296ce709dc01870","0390f2214e12203c","039cf97cb3885bc0","04fd420176be05c1","05a8a301c0003780","05e66d0be49e027a","0aabf9978d6c1976","0add77586f25189d","0d17116cce6cd5e3","0d95a0ceb34fc6f1","0e44bcc54eaebe5f","0ec92cc4249a78bb","0ee1af2a410b17d8","112608299bba6140","1407289e381df336","15a5b58a3a22df2a","15c34c906ac8b908","1702071f810bed34","17761234145ad256","187f053719d2206e","19a0f73f65b212da","19fa793c58887164","1a7dbcfb216ed984","1b14318ca02eeada","1cd9bc634417a981","1cfc0a2558857e87","1dfc591be994933e","1fa497691eb7c266","20ff9e83842556e7","21e71a8255a23fba","2374acfc10e2856d","23833b143a9df9a1","252d7d1918382b30","2891d4c723a11554","28c70aed49666625","2b12548ea9a26733","2b4c23611363ca49","2c062bc42807dc97","2c8d50980febb198","2df9f97cd6586068","2e51149d58cc6777","300260edd2874f2d","318677e7a4d285a0","323b3764101b1296","3406fa59069f6845","3418d12baef02f3c","344e304452dc72d5","346ead06ac8c69f3","355dc0e2e6c6be4e","3ba6df7a0d8ce9cc","3be5dacd1837226a","3d479ec704a173fa","3ded230430ee2590","3e7b4f542f8df12c","3e8ad5988701d3f6","40bb538794d42890","4208aa08680e120d","45fe0471e151b08b","4683848e84952ab8","47072c7c53d05ebc","4757c84de337930b","48e74d16cbfa45e3","49669a09b183ba66","49e779574d6106dd","4ce2194772fb9fec","4f09104daf5ba5ca","5034b73086ccafec","509c6f5687ee4a8a","50a37379dcc6c285","5257b845b0f23ebc","53ee2d9052165a37","54d209e7e321ba05","55e52a40b5d79b20","56547b837d9925bd","5681f3efec027bb3","56f461b68c70d514","5911a3b7090199fb","5a53c4e2b9144bea","5af770c45604f8ce","5b9c019537e61e8c","5c0525c0cfb49a4c","5c328c66aebf35c2","5d4389902b7a1230","5d6f22410f5949b7","60aa3af524b8e3d4","60b227610d3c32bc","6118bc6caf96212f","611b6752059e35b4","612df2975f0911b8","6207482024c5fd9b","63fcf180886f3ee9","64952657564ac80b","652059bbff01b947","657fde7e6b7c5022","6714207ed48b0464","6779f6d8f122374e","677ea27c05f1a634","68f05ab862676b0d","6992feba843e3b84","6f6b8d4baad18e0c","70b3df8090a47177","70f21bca39f8ad66","71996c117964b3e3","71fd409891c40b7a","7359cd38fb6f4e5f","739489f726fc39f8","76c4122122312996","785ec243988600c6","78a7a69c077ecfdc","78f880b15bdf527c","7b53bfb908e600dc","7d6080c4c5f3ac28","7db0b7dbe9198665","7de7af880c99a7e4","7e39ed4b99383eeb","7e61ded8e3ae2371","7f1732ffa6159eb1","7fb750dd116507fe","801757b6b310456b","80879448645a5770","81e89c94c362212c","823fb4575dcee101","839a71b2ae1ed3cc","84b8a5a6f75d51ab","84d690628d0f4d29","88e20064789770e2","8919e24c5ce2816a","8be3f98f633e3561","8c7541bdc15a9357","8dc057ff021fc7f1","8e7bd6d0b2ecdc6f","8efefcb585ea794b","911d7fc4b8c8a0f2","91ab4f26e3c6f348","91c9a0113a71a427","926aa2a378c45939","92b0b849091e5555","92ef2381790a1276","95088e9dd85295fd","960a7c706257ea0b","98c5128c42d140fe","98d64e449af39d03","995ba081f7e2b0cd","9ae1a9dbf3fb93b7","9c51ec9ad7c1e018","9d611ede930e5962","9ea0bbe23e1d1aad","9ef4880c6edb2123","9f4fb3cfc4b1ade5","a054e7d60e882066","a09dcf112c9345a7","a236719883c0b1d8","a243de59b2d011e6","a2f4056b21115d43","a36c8b6617d1f517","a4d6fe2c1450281b","a526d35fb055216b","a836ba3bd6a5b237","a85222eff5bb9244","a885ba5d98ce46bf","a944b2f732760372","a9a0b814cd938ec0","a9dca1630af9a7e2","a9e081652a1aef19","aad19532d7780c6c","aad45a3abf2dd14e","ab5a4fcfd3397eff","ad88120e5ccc108a","ae6cafce2e785964","aebdbf9ce0be6d84","af2eb4e9bca12fb6","b0911551ad4565d9","b2b24814c181f319","b3cee404a0434d80","b611cae927f41d36","b73d6a34ed8d2839","b83c0eb36755cd84","b98a0ae5593e6369","b9bc79bfd0277e66","ba7e8d0c6d4fe972","bb126ca8a9cffa15","bb51a45b65f368b0","bb7f9baf4d309834","bc2a04b36a530fb6","bd0f6e95fd3667a0","bd8c9aae0855b150","be640574342f9145","bebbced6b695d236","bf18e2718c0d440e","bfbae74e962864b5","c01891759d6c4f2f","c0a91bf2b86b59ba","c0aeef0c4404220b","c18de7d104e56b65","c268a62e75a6e6cd","c269316a8fb1aef4","c27a93c925d7e8ae","c27fb3744d6285f9","c37f4bac82b9a6a2","c3b4b08090e25acf","c486b5b0998694d8","c54460b5beb4c89e","c599cd4c00f942b6","c78c88091754e7c2","c8c9598f8c4da0f7","c94c4c7b5775cc2b","c98ebb5a3f6ddddf","c9fd5909b862647c","ce940b37ace91453","ceb1dd7abc4d2de3","cf56badd6a32cc9d","cf9d724bb88153e6","cfa481f13ee33032","d1bab293b9855d7a","d1ca004ed00c1243","d1f999d7b6e6a4f2","d224d52e1668c641","d3195a49f8539847","d36c1d9b2c71eb0e","d45b2b89640bf050","d75041520a656dbf","d9355e2acf83e22b","dbbaadd28af3826d","dc17f8b88d0e48a4","de68993bba6ad983","e3bcc5316b65b7b0","e3c5c6e1a15f4cd2","e5a6ec7657990b89","e6f7b6d9e22cd324","e719b4c6e4da60b5","e96f7139032f8f5d","e976a8bdc0d7f6a6","e9dc7a3acfe9caae","ea322c5300aa2796","ea9a83af99e236cf","eb4f145a7e0568ee","eb85ee57dc64978f","ebc77e1cefd43d5f","ebe3cfbb7f589b5a","ec911cb3a92d21b4","ecdb5b426197607e","edb2f543cc59a381","ef4be25f16f19a5e","f3a9177bae9cd87f","f51f10b884794568","f53ce31234b74ced","f58238fa543d5ce3","f7856b17a664eb79","f7bfa8a415de8b34","f9ee29866711515f","fab944690f736227","fccd4ff79c0c664d","fd7e2d86959f135e","fd9018fe65219125","fd940a43c740ed46"];
+        for stage in &p.stages {
+            let hash=stage.shader.hash.as_str();
+            if DIRECT.binary_search(&hash).is_err() {continue;}
+            let mut views=String::new();
+            for (slot,entries) in [(0usize,&[4u64,22,27,57,72,95,101,117,121,126,145][..]),(1,&[0,9,10][..])] {
+                let Some(&Root::Table(table))=self.roots_ref(false).get(slot) else { continue; };
+                for &entry in entries {
+                    let Some(addr)=table.checked_add(entry*32) else{continue;};
+                    let inspect=slot==0 && matches!(entry,57|126);
+                    let Some(view)=crate::descriptor::view(addr) else{
+                        if inspect {let _=write!(views," x{slot}/{entry}=absent");}
+                        continue;
+                    };
+                    if inspect && let Some((desc,format,dim,mip,count))=pt_cast_sample(&view) {
+                        let _=write!(views," s{slot}/{entry}={desc} cast{slot}/{entry}={format}.{dim}.{mip}.{count}");
+                    } else if let View::Shader(r,_)=&view && let Some(desc)=crate::pt::describe(*r) {
+                        let _=write!(views," s{slot}/{entry}={desc}");
+                    } else if let Some(b)=crate::descriptor::host::buffer_range(&view) {
+                        let _=write!(views," b{slot}/{entry}={:08x}.{}",crate::pt::short(b),b.1);
+                    } else if inspect {
+                        match &view {
+                            View::Placed(unordered,r,v)=>{
+                                let _=write!(views," x{slot}/{entry}=placed.{}.{}.{}.{}.{}",*unordered as u32,r[0],r[8],v[0],v[1]);
+                            }
+                            View::Shader(_,_)=>{let _=write!(views," x{slot}/{entry}=unmade");}
+                            _=>{let _=write!(views," x{slot}/{entry}=other");}
+                        }
+                    }
+                }
+            }
+            for (k,&r) in self.targets.iter().enumerate() {
+                if let Some(desc)=crate::pt::describe(r) {
+                    let _=write!(views," rt{k}={desc}");
+                }
+            }
+            self.pt_ao_slots(false,hash,frame,&mut views);
+            tracing::info!("PT_DIRECT frame={frame} hash={hash}{views}");
+        }
+    }
+}
+
+// State::tables_done hands ordinary table slots back at first submission.
+// An open recording may run again. Give these slots their own lease held
+// by the recording itself until reset or release, like the RR view ring.
+struct PtProjectionSlots {
+    host: std::sync::Arc<crate::descriptor::host::HostHeap>,
+    first: u32,
+    count: u32,
+    resources: Vec<HeldResource>,
+}
+
+impl Drop for PtProjectionSlots {
+    fn drop(&mut self) {
+        self.host.release(self.first, self.count);
+    }
+}
+
+impl State {
+    fn pt_projection_upload(
+        &self,
+        list: &HostList,
+        src: &mut [u32; 128],
+        frame: u64,
+        token: u32,
+        tag: u32,
+        near: Option<(u64, u64)>,
+        samplers: u32,
+    ) {
+        if !crate::pt_material::projection::enabled() || frame == 0 || token == 0 || tag == 0
+            || crate::frame::current() != frame || self.heaps[0] == 0
+            || self.host_heaps != self.heaps
+        {
+            return;
+        }
+        let heap_key = self.heaps[0];
+        let heap = crate::descriptor::heap(heap_key as This);
+        let Some(host) = heap.pt_projection_owner() else { return; };
+        let limit = host.count().min(host.title_null()).min(0x01000000);
+        if limit <= 1 || samplers > 0xff { return; }
+        let trace = crate::pt::trace() && frame % 240 < 2;
+        // Sampler metadata is independently observable even when no slot
+        // passes. No projection may be sampled on this header alone.
+        src[96..100].copy_from_slice(&[0x504c5031, limit, samplers, 0]);
+        let exact = crate::pt_material::pt_projection_witness(token, tag, near);
+        if trace {
+            tracing::info!(frame, token, tag, limit, samplers, exact, "PT_PROJECTION gather");
+        }
+        if !exact { return; }
+        let Some(requested) = crate::pt_material::projection::current() else { return; };
+        let hints=requested.hints();
+        if hints.is_empty() || hints.len()>14 {return;}
+        let count=hints.len() as u32;
+        let Some(first) = host.dynamic(count) else { return; };
+        let mut pins = PtProjectionSlots {
+            host, first, count, resources: Vec::with_capacity(count as usize),
+        };
+        let mut n = 0usize;
+        for &(index, shape, expected_codes) in hints {
+            if index == 0 || index >= limit || n >= 14 { continue; }
+            // Only success advances n. A failed proof publishes nothing.
+            let slot = first + n as u32;
+            match pins.host.pt_projection_copy(heap, index, shape, slot) {
+                Ok((resource, format)) => {
+                    pins.resources.push(HeldResource(resource));
+                    let matched = expected_codes & ((1u32 << (samplers & 15)) | (1u32 << (samplers >> 4))) != 0;
+                    src[100 + n] = (shape << 24) | index;
+                    // No title index is ever supplied as a private slot.
+                    // A future shader would also need a per-role sampler test.
+                    if matched { src[114 + n] = slot; }
+                    if trace {
+                        tracing::info!(frame, index, shape, format, matched, "PT_PROJECTION copied");
+                    }
+                    n += 1;
+                }
+                Err(reason) => {
+                    if trace {
+                        tracing::info!(frame, index, shape, reason, "PT_PROJECTION rejected");
+                    }
+                }
+            }
+        }
+        if crate::frame::current() == frame && crate::pt_material::pt_projection_witness(token, tag, near) {
+            if n != 0 {
+                let used = n as u32;
+                if used < count {
+                    pins.host.release(first + used, count - used);
+                    pins.count = used;
+                }
+                list.hold(Box::new(pins));
+                src[99] = used;
+            }
+        } else {
+            src[96..128].fill(0);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pld1_payload(
+    disp_frame: u64,
+    rec_count: u32,
+    pal_count: u32,
+    recs_bytes: usize,
+    pal_bytes: usize,
+    hdr_flags: u32,
+    recs_src: &[u8],
+    pal_src: &[u8],
+) -> Vec<u8> {
+    let hdr: [u32; 8] = [
+        0x3144_4C50, // 'PLD1'
+        u32::try_from(disp_frame).unwrap_or(u32::MAX),
+        rec_count,
+        pal_count,
+        recs_bytes as u32,
+        pal_bytes as u32,
+        hdr_flags,
+        0,
+    ];
+    let mut payload = vec![0u8; 32 + recs_bytes + pal_bytes];
+    for (i, w) in hdr.into_iter().enumerate() {
+        payload[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let rn = recs_src.len().min(recs_bytes);
+    payload[32..32 + rn].copy_from_slice(&recs_src[..rn]);
+    let pn = pal_src.len().min(pal_bytes);
+    payload[32 + recs_bytes..32 + recs_bytes + pn].copy_from_slice(&pal_src[..pn]);
+    payload
+}
+
+#[cfg(test)]
+#[test]
+fn pld1_payload_header_and_sections_match_decoder_spec() {
+    let recs = vec![0xABu8; 1024];
+    let pal = vec![0xCDu8; 48];
+    let out = build_pld1_payload(3075, 2, 3, 1024, 48, 3, &recs, &pal);
+    assert_eq!(out.len(), 32 + 1024 + 48);
+    assert_eq!(&out[0..4], b"PLD1");
+    let u32_at = |off: usize| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+    assert_eq!(u32_at(0), 0x3144_4C50);
+    assert_eq!(u32_at(4), 3075);
+    assert_eq!(u32_at(8), 2);
+    assert_eq!(u32_at(12), 3);
+    assert_eq!(u32_at(16), 1024);
+    assert_eq!(u32_at(20), 48);
+    assert_eq!(u32_at(24), 3);
+    assert_eq!(u32_at(28), 0);
+    assert!(out[32..32 + 1024].iter().all(|&b| b == 0xAB));
+    assert!(out[32 + 1024..].iter().all(|&b| b == 0xCD));
 }

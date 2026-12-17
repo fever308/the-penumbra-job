@@ -998,6 +998,7 @@ impl Drop for Feature {
 
 /// A context the title made.
 struct Context {
+    pt_stream: u64,
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
@@ -1159,6 +1160,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         _ => (None, None, FFX_OK),
     };
     let ctx = Context {
+        pt_stream:crate::rr::early_view::start(),
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
@@ -1194,6 +1196,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
+    crate::rr::early_view::end();
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
@@ -1679,6 +1682,62 @@ fn evaluate_with_history(
     }
 }
 
+
+#[cfg(test)]
+mod pt_lens_tests {
+    use super::*;
+    #[test]
+    fn pt_rr_lens_corrects_only_output_aspect_padding_without_depth_or_jitter() {
+        for reversed in [false, true] {
+            for [w,h] in [[1920,1088],[2224,1248],[1120,624],[3840,2160]] {
+                let out=[3840,2160];
+                let planes=[0.0625,1250.0];
+                let fov=1.16;
+                let native=view_to_clip(planes,fov,16./9.,reversed).unwrap();
+                let legacy=view_to_clip(planes,fov,w as f32/h as f32,reversed).unwrap();
+                let scale=[native[0][0],native[1][1]];
+                let actual=pt_lens(legacy, [w,h],out,scale);
+                assert_eq!(actual,Some(native));
+                for bad in [[f32::NAN,scale[1]],[0.,scale[1]],[scale[0],-1.],
+                            [scale[0]*0.999,scale[1]], [scale[0],scale[1]*1.008]] {
+                    assert_eq!(pt_lens(legacy,[w,h],out,bad),None);
+                }
+                assert_eq!(pt_lens(legacy,[w,h],[0,0],scale),None);
+                assert_eq!(pt_lens(legacy,[w,h],[1600,1200],scale),None);
+                assert_eq!(pt_lens(legacy,[w,h],[3440,1440],scale),None);
+                assert_eq!(pt_lens(legacy,[w,0],out,scale),None);
+            }
+        }
+    }
+}
+
+// Only admit a non-jittered projection at the title's actual display aspect.
+// Alignment of the internal surfaces can change render width and height by
+// several pixels. Independent lens coefficients come from the same title
+// constants as the accepted RR view. Do not invent missing camera data.
+fn pt_lens(mut clip: [[f32;4];4], render: [u32;2], out: [u32;2], scale: [f32;2]) -> Option<[[f32;4];4]> {
+    if render.contains(&0) || out.contains(&0) { return None; }
+    let ra=render[0] as f32/render[1] as f32;
+    let oa=out[0] as f32/out[1] as f32;
+    let [x,y]=scale;
+    let near=|a:f32,b:f32| a>0.0 && b>0.0 && a.is_finite() && b.is_finite()
+        && (a/b-1.0).abs()<=0.00008;
+    if (ra/oa-1.0).abs()>0.025 || !near(clip[1][1],y)
+        || !near(clip[1][1]/clip[0][0],ra) || !near(y/x,oa)
+    {
+        return None;
+    }
+    clip[0][0]=x;
+    clip[1][1]=y;
+    Some(clip)
+}
+
+fn pt_lens_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::rr::rays::enabled() &&
+        crate::pt_config::get().ray_reconstruction.lens.is_on())
+}
+
 fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
@@ -1861,8 +1920,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
+    let title_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     let jitter = signed_jitter(
-        [read(desc, 0x168), read(desc, 0x16C)],
+        title_jitter,
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
     );
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -1984,8 +2044,26 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    // Cut the recording interval at every attempt, including missing inputs.
+    let mut packet=crate::rr::candidate::take(ctx.pt_stream,dispatch,reset);
+    let pt_serial=packet.as_ref().map_or(0,|p|p.serial());
+    if crate::rr::guide_audit::enabled() {
+        crate::rr::guide_audit::note(if reset {"cut"} else {"attempt"},crate::queue::presented()+1,pt_serial,dispatch);
+    }
+    // Diagnostic identity uses only the short session-local texture labels
+    // already present in PT_BIND. Never infer command order from these lines.
+    if crate::pt::trace() && crate::rr::candidate::early::enabled() && crate::pt_material::probe_profile() {
+        let frame=crate::queue::presented()+1;
+        if frame%300==0 || (3008..=3272).contains(&frame) {
+            let inputs=[title_color,title_depth,title_vectors,out].map(|h|crate::pt::describe(h as usize));
+            tracing::info!(frame,serial=pt_serial,?inputs,"PT_FFX resources");
+        }
+    }
+    let mut pt_rr_recorded=false;
     if reset {
-        crate::rr::reset_guides(Some(crate::queue::presented() + 1));
+        let keep=crate::queue::presented() + 1;
+        crate::rr::reset_guides(Some(keep));
+        crate::rr::guide_audit::note("reset_keep",keep,pt_serial,dispatch);
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
@@ -2036,17 +2114,89 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        let pt_requested = crate::rr::pt::config().enabled() && crate::rr::asked();
+        let mut route_reason = "gather";
+        let mut route_packet = false;
+        let mut route_switch = false;
+        let legacy = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+        let viewport = if pt_requested && pt_lens_enabled() && !ngx.negate_jitter {
+            crate::rr::viewport::read(planes,fov,depth_inverted,render,request.output,title_jitter)
+                .filter(|cur|legacy.and_then(|p|pt_lens(p,render,request.output,cur.guide.scale)).is_some())
+        } else {None};
+        if let Some(mut guides) = crate::rr::gather(list, packet.take(), viewport, render, title_depth as usize, ctx.flags, color_res.as_ref()) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-                let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
-                let rr_reset = reset || crate::rr::switching(true);
+                // The stock observations still identify the recordings used by
+                // the material passes. The current upscaler camera is independent.
+                let previous = guides.view.map(|v| v.ngx_world_to_view());
+                let wtv = guides.pt.viewport.map(|v| v.world_to_view).or(previous);
+                let lens_view = guides.pt.viewport.map(|v|v.guide).or(guides.view);
+                let vtc = if let (true, Some(v), Some(clip)) = (pt_lens_enabled(), lens_view, legacy) {
+                    let corrected = pt_lens(clip, render, request.output, v.scale);
+                    guides.pt.lens_applied = corrected.is_some();
+                    let chosen = corrected.unwrap_or(clip);
+                    guides.pt.lens = Some([v.scale[0], v.scale[1], clip[0][0], clip[1][1], chosen[0][0], chosen[1][1]]);
+                    Some(chosen)
+                } else {legacy};
+                route_switch = crate::rr::switching(true);
+                let rr_reset = reset || route_switch;
+                crate::rr::guide_audit::note("projection",guides.pt.frame,pt_serial,u64::from(reset)+2*u64::from(rr_reset));
+                let guarded = pt_requested && crate::rr::guard_enabled();
+                if crate::rr::mirror::enabled() {
+                    // SAFETY: input() returned this list's actual readable depth resource.
+                    if let Some(typed_depth) = unsafe { ID3D12Resource::from_raw_borrowed(&depth) } {
+                        crate::rr::mirror::attach(list, &mut guides, typed_depth, title_depth as usize, crate::rr::mirror::Projection {
+                            render, planes, jitter: title_jitter, inverted: depth_inverted, clip: vtc,
+                            // A camera cut invalidates evidence. Changing denoisers resets
+                            // NGX's history but does not discard fresh scene evidence.
+                            reset: if guarded { reset } else { rr_reset },
+                        });
+                        if guarded && !reset && !route_switch && guides.pt.mirror_status=="age" &&
+                            crate::rr::candidate::prefix::enabled() {
+                            crate::rr::candidate::prefix::inspect(list.id(),ctx.pt_stream,dispatch,pt_serial,
+                                &guides,typed_depth,title_depth as usize,crate::rr::mirror::Projection {
+                                    render,planes,jitter:title_jitter,inverted:depth_inverted,clip:vtc,reset,
+                                });
+                        }
+                        if guarded && !reset && route_switch && guides.pt.mirror_status=="bootstrap" &&
+                            crate::rr::candidate::bootstrap::enabled() {
+                            crate::rr::candidate::bootstrap::inspect(ctx.pt_stream,dispatch,pt_serial,
+                                &guides,typed_depth,title_depth as usize,crate::rr::mirror::Projection {
+                                    render,planes,jitter:title_jitter,inverted:depth_inverted,clip:vtc,reset,
+                                });
+                        }
+                    }
+                }
                 let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
-                let result = {
+                let admit = crate::rr::guard::Inputs {
+                    converted: guides.converted,
+                    packed: guides.packed,
+                    recorded: guides.pt.mirror_status == "recorded",
+                    hit: guides.hit.is_some(),
+                    viewport: guides.pt.viewport.is_some(),
+                    lens: guides.pt.lens_applied,
+                    raster: guides.pt.raster_applied,
+                    current: guides.pt.current_mirror,
+                    world: wtv.is_some(),
+                    clip: vtc.is_some(),
+                }.accept(guarded);
+                route_packet = guides.pt.packet_flags[1];
+                route_reason = if admit { "evaluate" } else { guides.pt.mirror_status };
+                if !admit {
+                    static DECLINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let count = DECLINED.fetch_add(1, Relaxed) + 1;
+                    if count <= 32 || count.is_power_of_two() || reset {
+                        tracing::info!(count, frame = guides.pt.frame, dispatch,
+                            reason = guides.pt.mirror_status, cut = reset, switching = crate::rr::switching(true),
+                            viewport = guides.pt.viewport.is_some(), lens = guides.pt.lens_applied,
+                            raster = guides.pt.raster_applied, current = guides.pt.current_mirror,
+                            "PT RR guard deferred to SR");
+                    }
+                }
+                let result = admit.then(|| {
                     let _held = lock();
                     evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
                         set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
@@ -2062,10 +2212,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         // SAFETY: open host list, live RR feature, guide textures and parameter map.
                         unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
                     })
-                };
+                });
+                // Conversion or feature creation may already have touched the list.
+                // A missing guide is a local policy decision, never a driver refusal.
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
-                evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
+                evaluated_reset = result.and_then(|r| r.map_err(crate::rr::eval_failed).ok());
                 if evaluated_reset.is_some() {
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
@@ -2092,13 +2244,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             }
                         }
                     }
+                    pt_rr_recorded=true;
+                    if guarded {
+                        crate::rr::candidate::delivered(guides.pt.receipt,ctx.pt_stream,dispatch);
+                    }
                     crate::rr::took(true);
+                if crate::rr::guide_audit::enabled() {
+                    crate::rr::guide_audit::note("rr_ok",crate::queue::presented()+1,pt_serial,dispatch);
+                }
                     crate::rr::eval_succeeded();
+                    if pt_requested {
+                        crate::rr::pt::evaluated(render, request.output, [ctx.pt_stream,dispatch,pt_serial], Some((&guides, wtv.is_some(), vtc.is_some())));
+                    }
                 }
             } else {
                 if made || guides.converted {
                     state.after_foreign(list);
                 }
+                route_reason = "feature";
                 crate::rr::creation_failed();
             }
         }
@@ -2130,13 +2293,38 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             state.after_foreign(list);
             list.hold(Box::new(feature));
             evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
+            if pt_requested && route_switch && route_reason=="bootstrap" && crate::rr::candidate::bootstrap::enabled() {
+                crate::rr::candidate::bootstrap::finish(ctx.pt_stream,dispatch,pt_serial,reset,sr_reset,evaluated_reset);
+            }
             if evaluated_reset.is_some() {
                 crate::rr::took(false);
+                if crate::rr::guide_audit::enabled() {
+                    crate::rr::candidate::prefix::ownership::sr(list.id(),ctx.pt_stream,dispatch,pt_serial);
+                    crate::rr::guide_audit::note("sr_ok",crate::queue::presented()+1,pt_serial,dispatch);
+                }
+                if pt_requested {
+                    crate::rr::pt::evaluated(render, request.output, [ctx.pt_stream,dispatch,pt_serial], None);
+                }
             }
         }
 
         drop(restore_mask);
         if let Some(reset) = evaluated_reset {
+            if pt_requested && crate::rr::guide_audit::enabled() && dispatch<=20000 {
+                tracing::info!(frame=crate::queue::presented()+1,stream=ctx.pt_stream,dispatch,serial=pt_serial,
+                    rr=pt_rr_recorded,packet=route_packet,reset,"PT_VALIDATED_DISPATCH");
+            }
+            if pt_requested && crate::rr::guard_enabled() && (!pt_rr_recorded || route_switch || reset || dispatch == 1) {
+                // Changes of denoiser, including sparse late switches between
+                // 240-call checkpoints. Count successful SR separately.
+                static EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let event = EVENTS.fetch_add(1, Relaxed) + 1;
+                if event <= 256 || event.is_power_of_two() {
+                    tracing::info!(event, frame = crate::queue::presented()+1, dispatch, reset,
+                        rr = pt_rr_recorded, packet = route_packet, switching_to_rr = route_switch,
+                        reason = route_reason, "PT RR guard outcome");
+                }
+            }
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             if dispatch == 1 {
@@ -2183,6 +2371,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
+    crate::rr::early_view::actual(ctx.pt_stream,pt_serial,render,upscale,title_jitter,
+        !pt_rr_recorded || reset || evaluated_reset!=Some(false));
     if evaluated_reset.is_some() {
         FFX_OK
     } else {

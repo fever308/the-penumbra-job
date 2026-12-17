@@ -686,6 +686,34 @@ const OVER: &[&str] = &[
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
 
+/// Full-resolution (`1920x1088`) direct reflection passes whose indirect
+/// dispatch group counts can exceed `PART` (`65,535`) once the full reflection
+/// grid is active. Split only while the direct full-res reflection path is active.
+const OVER_FULL_SR: &[&str] = &[
+    "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning (full-res SR)
+    "4031c6c05fa7ec48", // TemporalResolve_Opaque_FrameStatistics (full-res SR)
+    "63381c3250b287fa", // SpatialFilter_Std (4x larger at full-res SR)
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar (full-res SR)
+    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR (full-res SR)
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha (full-res SR)
+    "dd411d22d78b3625", // CS_GenerateRayBins (full-res SR)
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    "ff6fdf23ce0b9048", // SpatialFilter (4x larger at full-res SR)
+];
+
+/// Armed by `larp_hle::pt_reflections` while the full-resolution direct SR path is active.
+static FULL_SR_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables indirect dispatch splitting for [`OVER_FULL_SR`].
+pub(crate) fn set_full_sr_split(on: bool) {
+    FULL_SR_SPLIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`OVER_FULL_SR`] is split now.
+pub(crate) fn full_sr_split() -> bool {
+    FULL_SR_SPLIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
 const BOUNDED: &[(&str, Bound)] = &[
@@ -827,9 +855,18 @@ pub(crate) fn bound_guarded(
 }
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`] (and [`OVER_FULL_SR`]
+/// while full-res direct reflections are active).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
+    bounded_at(hash, full_sr_split())
+}
+
+/// [`bounded`] with [`OVER_FULL_SR`] split or not (`full_sr`).
+fn bounded_at(hash: &str, full_sr: bool) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
+        return None;
+    }
+    if full_sr && OVER_FULL_SR.binary_search(&hash).is_ok() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -1420,6 +1457,23 @@ mod tests {
         let mut expected = [[0, 2, 1]; SPLIT as usize];
         expected[0][0] = PART;
         assert_eq!(split_on_card([PART + 1, 2, 1]), expected);
+    }
+
+    #[test]
+    fn over_full_sr_is_sorted_disjoint_from_over_and_gated() {
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER must stay sorted");
+        assert!(OVER_FULL_SR.windows(2).all(|w| w[0] < w[1]), "OVER_FULL_SR must stay sorted");
+        for &h in OVER_FULL_SR {
+            assert!(OVER.binary_search(&h).is_err(), "{h} is already in OVER");
+            assert_ne!(bounded_at(h, false), None, "{h} must not split when full-res SR is off");
+            assert_eq!(bounded_at(h, true), None, "{h} must split when full-res SR is active");
+        }
+        for &(h, b) in BOUNDED.iter().filter(|(h, _)| OVER_FULL_SR.binary_search(h).is_err() && OVER.binary_search(h).is_err()) {
+            assert_eq!(bounded_at(h, true), Some(b));
+        }
+        for &h in OVER {
+            assert_eq!(bounded_at(h, true), None);
+        }
     }
 
     #[test]

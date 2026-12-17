@@ -16,12 +16,21 @@ use super::{Map, Normals, Roughness, Specular};
 use crate::barriers::{Texture, record_textures, srv_to_uav_around};
 use crate::host::HostList;
 
+pub(crate) mod mirror;
+
 pub(super) const NOV: f32 = 0.5;
 pub(super) const UNWRITTEN: f32 = 0.5;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const REACTIVE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
 const GROUP: u32 = 8;
+
+/// Metadata only. The two trace replacements write distance into RG16F.x
+/// at work-list coordinates. A matching grid cannot prove which pixels ran.
+pub(super) fn trace_grid(size: [u32; 2], render: [u32; 2]) -> bool {
+    !size.contains(&0) && !render.contains(&0) &&
+        (size == render || size.map(|n| n.checked_mul(2)) == render.map(Some))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Kinds {
@@ -181,8 +190,11 @@ unsafe impl Send for Made {}
 unsafe impl Sync for Made {}
 
 impl Made {
-    fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
-        let source = format!("{}{SOURCE}", kinds.defines());
+    fn new(device: &ID3D12Device, kinds: Kinds, extended:bool) -> Result<Made, String> {
+        let source = if extended {
+            format!("{}#define RR_APPLY {}\n#define RR_METRICS {}\n{}",kinds.defines(),
+                u32::from(super::auto::apply()),u32::from(super::auto::stats()),if super::auto::phase(){include_str!("convert/phase.hlsl")}else if super::auto::tiles(){include_str!("convert/tiles.hlsl")}else if super::auto::age(){include_str!("convert/age.hlsl")}else if super::auto::raw(){include_str!("convert/raw.hlsl")}else{include_str!("convert/auto.hlsl")})
+        } else {format!("{}{SOURCE}", kinds.defines())};
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
         // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
@@ -202,10 +214,12 @@ impl Made {
     }
 }
 
-fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
+fn made(device: &ID3D12Device, kinds: Kinds, extended:bool) -> Result<&'static Made, String> {
     static MADE: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
-    let entry = MADE.get_or_init(|| {
-        let res = Made::new(device, kinds).map(|m| (kinds, m));
+    static AUTO: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
+    let cache=if extended { &AUTO } else { &MADE };
+    let entry = cache.get_or_init(|| {
+        let res = Made::new(device, kinds, extended).map(|m| (kinds, m));
         match &res {
             Ok(_) => tracing::info!(?kinds, "Ray Reconstruction: G-buffer conversion pass ready"),
             Err(why) => tracing::warn!("Ray Reconstruction: conversion pass failed: {why}"),
@@ -420,6 +434,7 @@ unsafe impl Send for HeldTargets {}
 static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
 
 pub(super) fn release_targets() {
+    mirror::release();
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(targets);
     // Lists that still name the ring's heap keep it.
@@ -548,17 +563,22 @@ pub(super) fn record(
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
+    stamp: &mut u32,
 ) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
-    let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
+    let made = match made(&host.device, kinds, *stamp!=0) {
+        Err(_) if *stamp!=0 => {*stamp=0; made(&host.device,kinds,false)?}
+        result=>result?,
+    };
+    let want_hit=if super::auto::apply(){*stamp!=0}else{hit.is_some()};
+    let outputs = targets(&host.device, render, [want_hit, color.is_some()])?;
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let words = constants(render, view, want_hit, color.is_some());
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -574,6 +594,7 @@ pub(super) fn record(
         list.list.SetPipelineState(&made.pso);
         list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, table);
+        if *stamp!=0 {super::auto::bind(list,*stamp);}
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
     record_textures(&list.list, &to_srv);
@@ -583,6 +604,17 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pt_trace_needs_a_whole_full_or_half_grid() {
+        let render = [1712, 960];
+        assert!(trace_grid([856, 480], render));
+        assert!(trace_grid(render, render));
+        for size in [[0, 0], [856, 960], [855, 480], [1920, 1080], [u32::MAX, 480]] {
+            assert!(!trace_grid(size, render));
+        }
+        assert!(!trace_grid([0, 0], [0, 0]));
+    }
 
     #[test]
     fn convert_hlsl_compiles_for_default_kinds() {
@@ -730,8 +762,11 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
+        let mut stamp = 0;
+        let first = record(&list, size, kinds, &inputs, None, None, None, &mut stamp).unwrap();
+        assert_eq!(stamp, 0);
+        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, &mut stamp).unwrap();
+        assert_eq!(stamp, 0);
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");

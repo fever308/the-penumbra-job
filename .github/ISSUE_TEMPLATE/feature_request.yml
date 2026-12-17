@@ -1,18 +1,26 @@
-name: Feature request
-description: An idea or improvement for VODKA.
+name: Feedback or suggestion
+description: Share feedback, technical observations, or a suggestion for The Penumbra Job.
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Feedback and suggestions are welcome. Please note that **The Penumbra Job** is independently maintained, development direction remains solely with the maintainer, and **external pull requests are not currently accepted**.
+
+        Do not name or reference the underlying title, and do not attach game files or proprietary assets.
+
   - type: textarea
     id: idea
     attributes:
-      label: What would you like?
-      description: What it should do, and why it would help you.
+      label: Feedback or suggestion
+      description: Describe your observation, idea, or suggestion and what problem it addresses.
     validations:
       required: true
+
   - type: textarea
-    id: links
+    id: context
     attributes:
-      label: Links
-      description: Another build, mod or LarpCity PR that already does it, if any.
+      label: Additional context (optional)
+      description: Include GPU/settings, technical references, or relevant rendering details if applicable.
     validations:
       required: false

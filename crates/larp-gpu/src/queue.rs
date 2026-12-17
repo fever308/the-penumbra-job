@@ -1146,6 +1146,7 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::rr::guide_audit::note("issue",frame,0,0);
     let total_draws = crate::draw::drawn();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1213,7 +1214,9 @@ extern "system" fn present(
                 })
                 .collect();
             let reflex = crate::reflex::present_begin();
+            crate::rr::guide_audit::note("host_begin",frame,0,0);
             let shown = host.present(&texture, &over, frame);
+            crate::rr::guide_audit::note("host_return",frame,0,0);
             crate::reflex::present_end(reflex);
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown, total_draws);

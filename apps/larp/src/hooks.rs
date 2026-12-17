@@ -2004,6 +2004,35 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
     }
 }
 
+/// Private camera registration diagnostic for PT-RR. Uses only the two known
+/// title selectors and rechecks their index around capture to reject slot change.
+fn pt_sample_view(selector: usize) -> Option<(u32, larp_hle::dlssfg::Camera)> {
+    let (v, base, _) = VIEWPORTS.get()?;
+    let offset = *v.index.get(selector)?;
+    let ix = base.checked_add(offset)? as *const i32;
+    // SAFETY: same named title globals and bounds as camera() above.
+    // Never use a record beyond the existing table or read title TLS here.
+    unsafe {
+        let idx = ix.read_volatile();
+        if !(0..16).contains(&idx) {
+            return None;
+        }
+        let record = base + v.table + idx as usize * v.record;
+        let m = (record + v.camera) as *const [[f32; 4]; 4];
+        let p = (record + v.perspective) as *const [f32; 4];
+        let matrix = m.read_volatile();
+        let [near, far, fov_degrees, aspect] = p.read_volatile();
+        if idx != ix.read_volatile()
+            || matrix != m.read_volatile()
+            || [near, far, fov_degrees, aspect] != p.read_volatile()
+            || ix.read_volatile() != idx
+        {
+            return None;
+        }
+        Some((idx as u32, larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect }))
+    }
+}
+
 /// Gives frame generation the title's camera, if this build's viewport
 /// records are known; false if not. Call before the title runs.
 pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
@@ -2015,6 +2044,7 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
+    larp_hle::dlssfg::set_pt_selectors(pt_sample_view);
     true
 }
 
@@ -3464,6 +3494,155 @@ pub fn population(blake3_hex: &str, base: usize) {
     }
     larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+static PT_SR_INIT_RESET: AtomicUsize = AtomicUsize::new(0);
+static PT_SR_FRAME_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static PT_SR_DESTROY: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn pt_sr_init_reset_hook(arg: usize) {
+    larp_hle::pt_reflections::before_sr_reset();
+    // SAFETY: stored before the detour is enabled; matches title's `sr_init_reset(arg)` signature.
+    let original: extern "system" fn(usize) =
+        unsafe { std::mem::transmute(PT_SR_INIT_RESET.load(Ordering::Acquire)) };
+    original(arg);
+    larp_hle::pt_reflections::after_sr_reset();
+}
+
+macro_rules! pt_pre_hook {
+    ($name:ident, $pre:path, $original:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "push rax",
+                "push rcx",
+                "push rdx",
+                "push r8",
+                "push r9",
+                "push r10",
+                "push r11",
+                "sub rsp, 0x88",
+                "movups [rsp + 0x20], xmm0",
+                "movups [rsp + 0x30], xmm1",
+                "movups [rsp + 0x40], xmm2",
+                "movups [rsp + 0x50], xmm3",
+                "movups [rsp + 0x60], xmm4",
+                "movups [rsp + 0x70], xmm5",
+                "call {pre}",
+                "movups xmm0, [rsp + 0x20]",
+                "movups xmm1, [rsp + 0x30]",
+                "movups xmm2, [rsp + 0x40]",
+                "movups xmm3, [rsp + 0x50]",
+                "movups xmm4, [rsp + 0x60]",
+                "movups xmm5, [rsp + 0x70]",
+                "add rsp, 0x88",
+                "pop r11",
+                "pop r10",
+                "pop r9",
+                "pop r8",
+                "pop rdx",
+                "pop rcx",
+                "pop rax",
+                "popfq",
+                "jmp qword ptr [rip + {original}]",
+                pre = sym $pre,
+                original = sym $original,
+            )
+        }
+    };
+}
+
+extern "C" fn pt_sr_frame_updating() {
+    larp_hle::pt_reflections::on_sr_frame_update();
+}
+
+extern "C" fn pt_sr_destroying() {
+    larp_hle::pt_reflections::before_sr_destroy();
+}
+
+pt_pre_hook!(pt_sr_frame_update_hook, pt_sr_frame_updating, PT_SR_FRAME_UPDATE);
+pt_pre_hook!(pt_sr_destroy_hook, pt_sr_destroying, PT_SR_DESTROY);
+
+/// Full-resolution (`1920x1088`) RT reflection grid & double-free guard for the
+/// PT mod (`larp_hle::pt_reflections`). Installed only when requested (on by
+/// default whenever `LARP_PT_DIFFUSE=1`, unless disabled via
+/// `LARP_PT_REFLECTION_FULL=0` or `LARP_REFLECTION_RESOLUTION=auto`).
+pub fn pt_reflections(blake3_hex: &str, base: usize) {
+    larp_hle::pt_reflections::read_env();
+    if !larp_hle::pt_reflections::requested() {
+        return;
+    }
+    let Some(table) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.pt_reflections.as_ref()) else {
+        tracing::warn!("pt reflections: no hook table for this build; staying on auto reflections");
+        return;
+    };
+    let f = &table.sr_init_reset;
+    // SAFETY: exact verified prologue in mapped image `base` before title threads run.
+    let reset_ok = unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            pt_sr_init_reset_hook as *const () as usize,
+            &PT_SR_INIT_RESET,
+        )
+    };
+    if let Err(e) = reset_ok {
+        tracing::warn!(
+            "pt reflections: sr_init_reset at title+{:#x} not placed: {e}; staying on auto reflections",
+            f.rva
+        );
+        return;
+    }
+    let fu = &table.sr_frame_update;
+    // SAFETY: as above.
+    let update_ok = match unsafe {
+        larp_loader::detour(
+            base + fu.rva,
+            fu.entry,
+            fu.rip_relative,
+            pt_sr_frame_update_hook as *const () as usize,
+            &PT_SR_FRAME_UPDATE,
+        )
+    } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                "pt reflections: sr_frame_update at title+{:#x} not placed: {e}",
+                fu.rva
+            );
+            false
+        }
+    };
+    let fd = &table.sr_destroy;
+    // SAFETY: as above.
+    let destroy_ok = match unsafe {
+        larp_loader::detour(
+            base + fd.rva,
+            fd.entry,
+            fd.rip_relative,
+            pt_sr_destroy_hook as *const () as usize,
+            &PT_SR_DESTROY,
+        )
+    } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                "pt reflections: sr_destroy at title+{:#x} not placed: {e}",
+                fd.rva
+            );
+            false
+        }
+    };
+    // SAFETY: `base` matches `table` and `sr_init_reset` is detoured.
+    unsafe { larp_hle::pt_reflections::hooked(base, table, update_ok, destroy_ok) };
+    tracing::info!(
+        update_ok,
+        destroy_ok,
+        rough_max = ?larp_hle::pt_reflections::reflect_rough_max(),
+        "pt reflections: full-resolution reflection hooks placed (verified at first SR reset)"
+    );
 }
 
 #[cfg(test)]

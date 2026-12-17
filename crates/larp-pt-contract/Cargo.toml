@@ -1,0 +1,15 @@
+[package]
+name = "larp-pt-contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed PT configuration, u247 layout / hmArgs.y feature-bit validation and BLAKE3-pinned pack manifests."
+
+[dependencies]
+blake3 = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

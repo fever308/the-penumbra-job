@@ -286,6 +286,7 @@ dependencies = [
  "cc",
  "larp-formats",
  "larp-pipeline",
+ "larp-pt-contract",
  "larp-shader",
  "larp-tracy",
  "smallvec",
@@ -355,6 +356,14 @@ dependencies = [
  "larp-core",
  "larp-tracy",
  "tracing",
+]
+
+[[package]]
+name = "larp-pt-contract"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
 ]
 
 [[package]]
